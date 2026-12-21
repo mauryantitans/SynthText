@@ -1,73 +1,329 @@
 # SynthText
-Code for generating synthetic text images as described in ["Synthetic Data for Text Localisation in Natural Images", Ankush Gupta, Andrea Vedaldi, Andrew Zisserman, CVPR 2016](http://www.robots.ox.ac.uk/~vgg/data/scenetext/).
 
+A toolkit for **generating synthetic scene-text images** — realistic photographs with text overlaid at plausible positions, complete with character- and word-level polygon annotations.
 
-**Synthetic Scene-Text Image Samples**
-![Synthetic Scene-Text Samples](samples.png "Synthetic Samples")
+SynthText is widely used for pre-training OCR, text detection, and scene-understanding models. The method is described in:
 
-The code in the `master` branch is for Python2. Python3 is supported in the `python3` branch.
+> *Synthetic Data for Text Localisation in Natural Images*, Ankush Gupta, Andrea Vedaldi, Andrew Zisserman — CVPR 2016.  
+> [Paper](http://www.robots.ox.ac.uk/~vgg/data/scenetext/) · [Original repo](https://github.com/ankush-me/SynthText)
 
-The main dependencies are:
+![Synthetic scene-text samples](samples.png)
+
+---
+
+## Table of Contents
+
+1. [How it works](#how-it-works)
+2. [Requirements](#requirements)
+3. [Installation](#installation)
+4. [Getting the data](#getting-the-data)
+5. [Quickstart](#quickstart)
+6. [CLI reference](#cli-reference)
+7. [Python API](#python-api)
+8. [Output format](#output-format)
+9. [Customization](#customization)
+10. [Troubleshooting](#troubleshooting)
+11. [Citation](#citation)
+
+---
+
+## How it works
+
+The pipeline runs in six stages for every background image:
+
+1. **Region extraction** — the background is over-segmented; candidate regions are ranked by area, aspect ratio, and texture score.
+2. **Planarity test** — each candidate region is validated as approximately planar using RANSAC on the depth map.
+3. **Homography** — a fronto-parallel homography is estimated so text can be placed on the 3-D surface naturally.
+4. **Text rendering** — words, lines, or paragraphs are rasterized with a random font, size, and (optionally) curved baseline. Each character is tracked as a rotated quadrilateral.
+5. **Colorization** — the rendered text mask is colored using a learned color model; optional effects (drop shadow, border, bevel) are applied.
+6. **Poisson compositing** — the text patch is blended onto the background with gradient-domain Poisson editing for photorealistic results.
+
+---
+
+## Requirements
+
+| Dependency | Minimum version |
+|---|---|
+| Python | 3.9 |
+| numpy | 1.22 |
+| Pillow | 9.0 |
+| pygame | 2.1 |
+| scipy | 1.8 |
+| h5py | 3.6 |
+| opencv-python | 4.5 |
+| matplotlib | 3.5 |
+| wget | 3.2 |
+
+---
+
+## Installation
+
+```bash
+# 1. Clone the repository
+git clone https://github.com/your-org/SynthText.git
+cd SynthText
+
+# 2. Create and activate a virtual environment (recommended)
+python -m venv env
+source env/bin/activate        # Windows: env\Scripts\activate
+
+# 3. Install dependencies
+pip install -r requirements.txt
+```
+
+---
+
+## Getting the data
+
+On first run, the data loader automatically downloads a pre-built background dataset
+(`data/dset.h5`) containing ~800 depth-segmented scene images. The download is ~2 GB;
+it happens once and is cached in `data/`.
+
+If you are offline or want to use your own backgrounds, see [Customization](#customization).
+
+---
+
+## Quickstart
+
+**Generate 100 images (PNG + JSON annotations):**
+
+```bash
+python generate.py --num 100 --output output/
+```
+
+**Generate from your own background photos:**
+
+```bash
+python generate.py --num 100 --images path/to/backgrounds/ --output output/
+```
+
+**Save as a single HDF5 file (classic format):**
+
+```bash
+python generate.py --num 500 --output results.h5 --format h5
+```
+
+**Visualize an existing HDF5 database:**
+
+```bash
+python visualize_results.py results/SynthText.h5
+```
+
+---
+
+## CLI reference
 
 ```
-pygame, opencv (cv2), PIL (Image), numpy, matplotlib, h5py, scipy
+python generate.py [OPTIONS]
 ```
 
-### Generating samples
+| Option | Default | Description |
+|---|---|---|
+| `--num N` | `10` | Number of images to generate |
+| `--output PATH` | `results_v2` | Output directory (folders mode) or `.h5` path |
+| `--format {folders,h5}` | `folders` | Output format |
+| `--images DIR` | *(auto)* | Folder of raw JPEG/PNG backgrounds (skips dset.h5) |
+| `--fonts F1,F2,...` | *(auto)* | Comma-separated TTF font paths |
+| `--data-dir DIR` | `data` | Path to the `data/` directory |
+| `--p-word F` | `0.25` | Probability of generating a single word |
+| `--p-line F` | `0.25` | Probability of generating a single line |
+| `--p-para F` | `0.50` | Probability of generating a paragraph |
+| `--extract FILE` | *(off)* | Extract an existing HDF5 to PNG + JSON |
+| `--verbose` | *(off)* | Enable DEBUG logging |
+
+### Examples
+
+```bash
+# Tune text layout mix
+python generate.py --num 200 --p-word 0.6 --p-line 0.3 --p-para 0.1
+
+# Custom fonts
+python generate.py --num 50 \
+    --fonts data/fonts/ubuntu/Ubuntu-Bold.ttf,data/fonts/ubuntu/Ubuntu-Regular.ttf
+
+# Extract existing database
+python generate.py --extract results/SynthText.h5 --output extracted/
+```
+
+---
+
+## Python API
+
+```python
+from generate import SynthTextGenerator
+
+# ── Minimal usage ──────────────────────────────────────────────────────────
+gen = SynthTextGenerator(data_dir="data")
+
+# Save PNG + JSON to output/
+gen.generate(num=100, output_dir="output/")
+
+# Save to a single HDF5 file
+gen.generate(num=100, output_dir="output.h5", fmt="h5")
+
+# ── Custom config ──────────────────────────────────────────────────────────
+from config import SynthConfig, FontConfig
+
+cfg = SynthConfig(
+    font=FontConfig(
+        p_word=0.50,
+        p_line=0.30,
+        p_para=0.20,
+        min_font_h=20,
+        max_font_h=80,
+    )
+)
+gen = SynthTextGenerator(data_dir="data", config=cfg)
+
+# ── Single image ───────────────────────────────────────────────────────────
+result = gen.generate_one(background_path="photo.jpg")
+# result.image   → H×W×3 uint8 numpy array
+# result.texts   → list of strings
+# result.char_bb → 2×4×n float32 — character quads
+# result.word_bb → 2×4×m float32 — word quads
+
+# ── Streaming iterator (memory-efficient) ─────────────────────────────────
+for result in gen.stream(num=1000):
+    process(result.image, result.char_bb, result.word_bb, result.texts)
+```
+
+### `GenerationResult` fields
+
+| Field | Type | Description |
+|---|---|---|
+| `image` | `np.ndarray` H×W×3 uint8 | Composited RGB image |
+| `texts` | `list[str]` | Text strings placed on the image |
+| `char_bb` | `np.ndarray` 2×4×n float32 | Per-character rotated quad corners |
+| `word_bb` | `np.ndarray` 2×4×m float32 | Per-word quad corners |
+
+The bounding-box layout for a single quad at index `i`:
 
 ```
-python gen.py --viz
+char_bb[:, :, i]  →  [[x0, x1, x2, x3],   # x coordinates (TL, TR, BR, BL)
+                       [y0, y1, y2, y3]]   # y coordinates
 ```
 
-This will download a data file (~56M) to the `data` directory. This data file includes:
+---
 
-  - **dset.h5**: This is a sample h5 file which contains a set of 5 images along with their depth and segmentation information. Note, this is just given as an example; you are encouraged to add more images (along with their depth and segmentation information) to this database for your own use.
-  - **data/fonts**: three sample fonts (add more fonts to this folder and then update `fonts/fontlist.txt` with their paths).
-  - **data/newsgroup**: Text-source (from the News Group dataset). This can be subsituted with any text file. Look inside `text_utils.py` to see how the text inside this file is used by the renderer.
-  - **data/models/colors_new.cp**: Color-model (foreground/background text color model), learnt from the IIIT-5K word dataset.
-  - **data/models**: Other cPickle files (**char\_freq.cp**: frequency of each character in the text dataset; **font\_px2pt.cp**: conversion from pt to px for various fonts: If you add a new font, make sure that the corresponding model is present in this file, if not you can add it by adapting `invert_font_size.py`).
+## Output format
 
-This script will generate random scene-text image samples and store them in an h5 file in `results/SynthText.h5`. If the `--viz` option is specified, the generated output will be visualized as the script is being run; omit the `--viz` option to turn-off the visualizations. If you want to visualize the results stored in  `results/SynthText.h5` later, run:
+### Folder structure (default)
 
 ```
-python visualize_results.py
+output/
+├── img/
+│   ├── scene001_00000.png
+│   ├── scene001_00001.png
+│   └── ...
+└── annotations/
+    ├── scene001_00000.json
+    ├── scene001_00001.json
+    └── ...
 ```
-### Pre-generated Dataset
-A dataset with approximately 800000 synthetic scene-text images generated with this code can be found [here](http://www.robots.ox.ac.uk/~vgg/data/scenetext/).
 
-### Adding New Images
-Segmentation and depth-maps are required to use new images as background. Sample scripts for obtaining these are available [here](https://github.com/ankush-me/SynthText/tree/master/prep_scripts).
+Each JSON annotation:
 
-* `predict_depth.m` MATLAB script to regress a depth mask for a given RGB image; uses the network of [Liu etal.](https://bitbucket.org/fayao/dcnf-fcsp/) However, more recent works (e.g., [this](https://github.com/iro-cp/FCRN-DepthPrediction)) might give better results.
-* `run_ucm.m` and `floodFill.py` for getting segmentation masks using [gPb-UCM](https://github.com/jponttuset/mcg).
+```json
+{
+  "image": "scene001_00000.png",
+  "text": ["Hello", "World"],
+  "charBB": [[[x0, x1, x2, x3], [y0, y1, y2, y3]], ...],
+  "wordBB": [[[x0, x1, x2, x3], [y0, y1, y2, y3]], ...]
+}
+```
 
-For an explanation of the fields in `dset.h5` (e.g.: `seg`,`area`,`label`), please check this [comment](https://github.com/ankush-me/SynthText/issues/5#issuecomment-274490044).
+### HDF5 format
 
-### Pre-processed Background Images
-The 8,000 background images used in the paper, along with their segmentation and depth masks, have been uploaded here:
-`http://www.robots.ox.ac.uk/~vgg/data/scenetext/preproc/<filename>`, where, `<filename>` can be:
+Each entry is stored under `/data/<key>`:
 
-|    filenames    | size |                      description                     |             md5 hash             |
-|:--------------- | ----:|:---------------------------------------------------- |:-------------------------------- |
-| `imnames.cp`    | 180K | names of images which do not contain background text |                                  |
-| `bg_img.tar.gz` | 8.9G | images (filter these using `imnames.cp`)             | 3eac26af5f731792c9d95838a23b5047 |
-| `depth.h5`      |  15G | depth maps                                           | af97f6e6c9651af4efb7b1ff12a5dc1b |
-| `seg.h5`        | 6.9G | segmentation maps                                    | 1605f6e629b2524a3902a5ea729e86b2 |
+```python
+import h5py
+with h5py.File("results/SynthText.h5", "r") as f:
+    key = list(f["data"].keys())[0]
+    img    = f["data"][key][...]                # H×W×3 uint8
+    charBB = f["data"][key].attrs["charBB"]    # 2×4×n float32
+    wordBB = f["data"][key].attrs["wordBB"]    # 2×4×m float32
+    txt    = f["data"][key].attrs["txt"]        # list of strings
+```
 
-Note: due to large size, `depth.h5` is also available for download as 3-part split-files of 5G each.
-These part files are named: `depth.h5-00, depth.h5-01, depth.h5-02`. Download using the path above, and put them together using `cat depth.h5-0* > depth.h5`.
+---
 
-[`use_preproc_bg.py`](https://github.com/ankush-me/SynthText/blob/master/use_preproc_bg.py) provides sample code for reading this data.
+## Customization
 
-Note: I do not own the copyright to these images.
+### Custom fonts
 
-### Generating Samples with Text in non-Latin (English) Scripts
-- @JarveeLee has modified the pipeline for generating samples with Chinese text [here](https://github.com/JarveeLee/SynthText_Chinese_version).
-- @adavoudi has modified it for arabic/persian script, which flows from right-to-left [here](https://github.com/adavoudi/SynthText).
-- @MichalBusta has adapted it for a number of languages (e.g. Bangla, Arabic, Chinese, Japanese, Korean) [here](https://github.com/MichalBusta/E2E-MLT).
-- @gachiemchiep has adapted for Japanese [here](https://github.com/gachiemchiep/SynthText).
-- @gungui98 has adapted for Vietnamese [here](https://github.com/gungui98/SynthText).
-- @youngkyung has adapted for Korean [here](https://github.com/youngkyung/SynthText_kr).
+Drop `.ttf` files anywhere and pass them via `--fonts` or the Python API:
 
-### Further Information
-Please refer to the paper for more information, or contact me (email address in the paper).
+```bash
+python generate.py --fonts my_fonts/Font1.ttf,my_fonts/Font2.ttf --num 100
+```
+
+Or place them in `data/fonts/` — they are picked up automatically.
+
+### Custom backgrounds (with depth)
+
+Prepare your images as a `dset.h5` file with the following groups:
+
+```
+dset.h5
+├── image/<name>    HDF5 dataset — H×W×3 uint8
+├── depth/<name>    HDF5 dataset — H×W×2 float32 (two depth channels)
+└── seg/<name>      HDF5 dataset — H×W float32  (segment label map)
+    attrs:  area  (list of pixel counts per segment)
+            label (list of segment label values)
+```
+
+See `prep_scripts/` for helper scripts.
+
+### Raw background images (no depth)
+
+If you don't have depth data, use `--images` to point at a folder of plain
+JPEG/PNG files. The pipeline falls back to single-line text and identity
+homographies:
+
+```bash
+python generate.py --num 200 --images my_backgrounds/ --output output/
+```
+
+### Text content / corpus
+
+Replace or extend `data/newsgroup/newsgroup.txt` with text in any language.
+The sampler draws random lines, words, and paragraphs from this file.
+
+---
+
+## Troubleshooting
+
+**`ModuleNotFoundError`** — run `pip install -r requirements.txt`.
+
+**`No module named 'pygame'`** on a headless server — pygame requires SDL.
+Install SDL system dependencies first:
+```bash
+sudo apt-get install libsdl2-dev libsdl2-ttf-dev   # Ubuntu/Debian
+```
+
+**Slow generation** — each image has a 5-second budget by default.
+On a CPU-only machine, expect ~2–5 images/min. The bottleneck is Poisson
+solving; it scales with image resolution.
+
+**`ValueError: probabilities do not sum to 1`** — check that
+`--p-word + --p-line + --p-para` equals exactly `1.0`.
+
+**Windows + SIGALRM** — the per-image timeout uses SIGALRM which is
+Linux/macOS only. On Windows the timeout is automatically disabled and
+generation continues without a time limit per image.
+
+---
+
+## Citation
+
+If you use this code in your research, please cite the original paper:
+
+```bibtex
+@InProceedings{Gupta16,
+  author    = {Gupta, Ankush and Vedaldi, Andrea and Zisserman, Andrew},
+  title     = {Synthetic Data for Text Localisation in Natural Images},
+  booktitle = {IEEE Conference on Computer Vision and Pattern Recognition},
+  year      = {2016},
+}
+```

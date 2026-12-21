@@ -88,3 +88,24 @@ ENV/
 
 # Rope project settings
 .ropeproject
+
+# SynthText — generated outputs
+results/
+results_v2/
+*.h5
+
+# SynthText — large data assets (download separately)
+data/dset.h5
+data/fonts/
+
+# IDE / editor
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# macOS
+.DS_Store
+
+# Virtual environments
+env/

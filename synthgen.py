@@ -1,691 +1,783 @@
-# Author: Ankush Gupta
-# Date: 2015
-
 """
-Main script for synthetic text rendering.
+Core synthesis pipeline for SynthText.
+
+Orchestrates region selection, homography computation, text placement,
+and Poisson blending to produce annotated synthetic scene-text images.
+
+Primary entry point: ``RendererV3.render_text()``.
 """
 
-from __future__ import division
+from __future__ import annotations
+
 import copy
+import itertools
+import logging
+import traceback
+from typing import Dict, List, Optional, Tuple
+
 import cv2
-import h5py
-from PIL import Image
-import numpy as np 
-#import mayavi.mlab as mym
-import matplotlib.pyplot as plt 
-import os.path as osp
+import numpy as np
+import matplotlib.pyplot as plt
 import scipy.ndimage as sim
 import scipy.spatial.distance as ssd
+from PIL import Image
+
 import synth_utils as su
 import text_utils as tu
 from colorize3_poisson import Colorize
-from common import *
-import traceback, itertools
+from common import TimeoutException, time_limit
+from config import RegionConfig, RenderConfig, SynthConfig
+
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Type aliases
+# ---------------------------------------------------------------------------
+
+CharBBArray = np.ndarray   # shape (2, 4, n)
+RegionDict = Dict
 
 
-class TextRegions(object):
+# ---------------------------------------------------------------------------
+# Region detection & filtering
+# ---------------------------------------------------------------------------
+
+class TextRegions:
     """
-    Get region from segmentation which are good for placing
-    text.
+    Static methods for finding image segments suitable for text placement.
+
+    Filters are applied in two stages:
+    1. Geometric/area filtering on the 2-D segmentation map.
+    2. Depth-based RANSAC plane fitting to retain mostly-planar surfaces.
     """
-    minWidth = 30 #px
-    minHeight = 30 #px
-    minAspect = 0.3 # w > 0.3*h
-    maxAspect = 7
-    minArea = 100 # number of pix
-    pArea = 0.60 # area_obj/area_minrect >= 0.6
 
-    # RANSAC planar fitting params:
-    dist_thresh = 0.10 # m
-    num_inlier = 90
-    ransac_fit_trials = 100
-    min_z_projection = 0.25
+    def __init__(self, cfg: Optional[RegionConfig] = None) -> None:
+        self.cfg = cfg or RegionConfig()
 
-    minW = 20
+    # ------------------------------------------------------------------
+    # Stage 1 — geometric filtering
+    # ------------------------------------------------------------------
 
-    @staticmethod
-    def filter_rectified(mask):
+    def filter(
+        self,
+        seg: np.ndarray,
+        area: np.ndarray,
+        label: np.ndarray,
+    ) -> RegionDict:
         """
-        mask : 1 where "ON", 0 where "OFF"
-        """
-        wx = np.median(np.sum(mask,axis=0))
-        wy = np.median(np.sum(mask,axis=1))
-        return wx>TextRegions.minW and wy>TextRegions.minW
+        Retain segments that meet geometric constraints.
 
-    @staticmethod
-    def get_hw(pt,return_rot=False):
-        pt = pt.copy()
-        R = su.unrotate2d(pt)
-        mu = np.median(pt,axis=0)
-        pt = (pt-mu[None,:]).dot(R.T) + mu[None,:]
-        h,w = np.max(pt,axis=0) - np.min(pt,axis=0)
-        if return_rot:
-            return h,w,R
-        return h,w
- 
-    @staticmethod
-    def filter(seg,area,label):
-        """
-        Apply the filter.
-        The final list is ranked by area.
-        """
-        good = label[area > TextRegions.minArea]
-        area = area[area > TextRegions.minArea]
-        filt,R = [],[]
-        for idx,i in enumerate(good):
-            mask = seg==i
-            xs,ys = np.where(mask)
+        Parameters
+        ----------
+        seg   : H×W integer segmentation map.
+        area  : pixel count per segment.
+        label : segment label array (parallel to *area*).
 
-            coords = np.c_[xs,ys].astype('float32')
-            rect = cv2.minAreaRect(coords)          
-            #box = np.array(cv2.cv.BoxPoints(rect))
+        Returns
+        -------
+        Dict with keys ``'label'``, ``'rot'``, ``'area'`` for qualifying regions,
+        sorted by descending area.
+        """
+        cfg = self.cfg
+        valid = area > cfg.min_area
+        good_labels = label[valid]
+        good_areas = area[valid]
+
+        keep: List[bool] = []
+        rotations: List[np.ndarray] = []
+
+        for idx, seg_label in enumerate(good_labels):
+            mask = seg == seg_label
+            xs, ys = np.where(mask)
+            coords = np.c_[xs, ys].astype("float32")
+            rect = cv2.minAreaRect(coords)
             box = np.array(cv2.boxPoints(rect))
-            h,w,rot = TextRegions.get_hw(box,return_rot=True)
+            h, w, rot = self._get_hw(box, return_rot=True)
 
-            f = (h > TextRegions.minHeight 
-                and w > TextRegions.minWidth
-                and TextRegions.minAspect < w/h < TextRegions.maxAspect
-                and area[idx]/w*h > TextRegions.pArea)
-            filt.append(f)
-            R.append(rot)
+            passes = (
+                h > cfg.min_height
+                and w > cfg.min_width
+                and cfg.min_aspect < w / max(h, 1e-6) < cfg.max_aspect
+                and good_areas[idx] / max(w * h, 1) > cfg.p_area
+            )
+            keep.append(passes)
+            rotations.append(rot)
 
-        # filter bad regions:
-        filt = np.array(filt)
-        area = area[filt]
-        R = [R[i] for i in range(len(R)) if filt[i]]
+        keep_arr = np.array(keep, dtype=bool)
+        good_labels = good_labels[keep_arr]
+        good_areas = good_areas[keep_arr]
+        rotations = [r for r, k in zip(rotations, keep) if k]
 
-        # sort the regions based on areas:
-        aidx = np.argsort(-area)
-        good = good[filt][aidx]
-        R = [R[i] for i in aidx]
-        filter_info = {'label':good, 'rot':R, 'area': area[aidx]}
-        return filter_info
+        sort_idx = np.argsort(-good_areas)
+        return {
+            "label": good_labels[sort_idx],
+            "rot": [rotations[i] for i in sort_idx],
+            "area": good_areas[sort_idx],
+        }
 
-    @staticmethod
-    def sample_grid_neighbours(mask,nsample,step=3):
+    # ------------------------------------------------------------------
+    # Stage 2 — depth / planarity filtering
+    # ------------------------------------------------------------------
+
+    def filter_depth(
+        self,
+        xyz: np.ndarray,
+        seg: np.ndarray,
+        regions: RegionDict,
+    ) -> RegionDict:
         """
-        Given a HxW binary mask, sample 4 neighbours on the grid,
-        in the cardinal directions, STEP pixels away.
+        Further filter *regions* to those lying on approximately planar surfaces.
+
+        Uses RANSAC to fit a plane to the 3-D point cloud of each candidate
+        region and discards regions that are too curved or face away from
+        the camera.
         """
-        if 2*step >= min(mask.shape[:2]):
-            return #None
+        cfg = self.cfg
+        plane_info: RegionDict = {k: [] for k in ("label", "coeff", "support", "rot", "area")}
 
-        y_m,x_m = np.where(mask)
-        mask_idx = np.zeros_like(mask,'int32')
-        for i in range(len(y_m)):
-            mask_idx[y_m[i],x_m[i]] = i
-
-        xp,xn = np.zeros_like(mask), np.zeros_like(mask)
-        yp,yn = np.zeros_like(mask), np.zeros_like(mask)
-        xp[:,:-2*step] = mask[:,2*step:]
-        xn[:,2*step:] = mask[:,:-2*step]
-        yp[:-2*step,:] = mask[2*step:,:]
-        yn[2*step:,:] = mask[:-2*step,:]
-        valid = mask&xp&xn&yp&yn
-
-        ys,xs = np.where(valid)
-        N = len(ys)
-        if N==0: #no valid pixels in mask:
-            return #None
-        nsample = min(nsample,N)
-        idx = np.random.choice(N,nsample,replace=False)
-        # generate neighborhood matrix:
-        # (1+4)x2xNsample (2 for y,x)
-        xs,ys = xs[idx],ys[idx]
-        s = step
-        X = np.transpose(np.c_[xs,xs+s,xs+s,xs-s,xs-s][:,:,None],(1,2,0))
-        Y = np.transpose(np.c_[ys,ys+s,ys-s,ys+s,ys-s][:,:,None],(1,2,0))
-        sample_idx = np.concatenate([Y,X],axis=1)
-        mask_nn_idx = np.zeros((5,sample_idx.shape[-1]),'int32')
-        for i in range(sample_idx.shape[-1]):
-            mask_nn_idx[:,i] = mask_idx[sample_idx[:,:,i][:,0],sample_idx[:,:,i][:,1]]
-        return mask_nn_idx
-
-    @staticmethod
-    def filter_depth(xyz,seg,regions):
-        plane_info = {'label':[],
-                      'coeff':[],
-                      'support':[],
-                      'rot':[],
-                      'area':[]}
-        for idx,l in enumerate(regions['label']):
-            mask = seg==l
-            pt_sample = TextRegions.sample_grid_neighbours(mask,TextRegions.ransac_fit_trials,step=3)
+        for idx, seg_label in enumerate(regions["label"]):
+            mask = seg == seg_label
+            pt_sample = self._sample_grid_neighbours(
+                mask, cfg.ransac_fit_trials, step=3
+            )
             if pt_sample is None:
-                continue #not enough points for RANSAC
-            # get-depths
+                continue
+
             pt = xyz[mask]
-            plane_model = su.isplanar(pt, pt_sample,
-                                     TextRegions.dist_thresh,
-                                     TextRegions.num_inlier,
-                                     TextRegions.min_z_projection)
-            if plane_model is not None:
-                plane_coeff = plane_model[0]
-                if np.abs(plane_coeff[2])>TextRegions.min_z_projection:
-                    plane_info['label'].append(l)
-                    plane_info['coeff'].append(plane_model[0])
-                    plane_info['support'].append(plane_model[1])
-                    plane_info['rot'].append(regions['rot'][idx])
-                    plane_info['area'].append(regions['area'][idx])
+            plane_model = su.isplanar(
+                pt, pt_sample, cfg.dist_thresh, cfg.num_inlier, cfg.min_z_projection
+            )
+            if plane_model is None:
+                continue
+
+            coeff = plane_model[0]
+            if np.abs(coeff[2]) > cfg.min_z_projection:
+                plane_info["label"].append(seg_label)
+                plane_info["coeff"].append(coeff)
+                plane_info["support"].append(plane_model[1])
+                plane_info["rot"].append(regions["rot"][idx])
+                plane_info["area"].append(regions["area"][idx])
 
         return plane_info
 
+    def get_regions(
+        self,
+        xyz: np.ndarray,
+        seg: np.ndarray,
+        area: np.ndarray,
+        label: np.ndarray,
+    ) -> RegionDict:
+        """Run both filtering stages and return qualifying regions."""
+        regions = self.filter(seg, area, label)
+        return self.filter_depth(xyz, seg, regions)
+
+    # ------------------------------------------------------------------
+    # Helpers
+    # ------------------------------------------------------------------
+
     @staticmethod
-    def get_regions(xyz,seg,area,label):
-        regions = TextRegions.filter(seg,area,label)
-        # fit plane to text-regions:
-        regions = TextRegions.filter_depth(xyz,seg,regions)
-        return regions
+    def _get_hw(
+        pt: np.ndarray, return_rot: bool = False
+    ) -> Tuple:
+        """Return (height, width[, rotation_matrix]) of a rotated bounding box."""
+        pt = pt.copy()
+        R = su.unrotate2d(pt)
+        mu = np.median(pt, axis=0)
+        pt = (pt - mu[None, :]).dot(R.T) + mu[None, :]
+        h, w = np.max(pt, axis=0) - np.min(pt, axis=0)
+        if return_rot:
+            return h, w, R
+        return h, w
 
-def rescale_frontoparallel(p_fp,box_fp,p_im):
+    @staticmethod
+    def filter_rectified(mask: np.ndarray, min_w: int = 20) -> bool:
+        """Return True iff the rectified mask has sufficient extent in both axes."""
+        wx = float(np.median(np.sum(mask, axis=0)))
+        wy = float(np.median(np.sum(mask, axis=1)))
+        return wx > min_w and wy > min_w
+
+    @staticmethod
+    def _sample_grid_neighbours(
+        mask: np.ndarray, nsample: int, step: int = 3
+    ) -> Optional[np.ndarray]:
+        """
+        Sample grid neighbourhoods from *mask* for RANSAC plane fitting.
+
+        Returns a 5×nsample index array, or *None* if the mask is too small.
+        """
+        if 2 * step >= min(mask.shape[:2]):
+            return None
+
+        y_m, x_m = np.where(mask)
+        mask_idx = np.zeros_like(mask, dtype="int32")
+        for i in range(len(y_m)):
+            mask_idx[y_m[i], x_m[i]] = i
+
+        H, W = mask.shape
+        xp = np.zeros_like(mask, dtype=bool)
+        xn = np.zeros_like(mask, dtype=bool)
+        yp = np.zeros_like(mask, dtype=bool)
+        yn = np.zeros_like(mask, dtype=bool)
+        xp[:, : W - 2 * step] = mask[:, 2 * step :]
+        xn[:, 2 * step :] = mask[:, : W - 2 * step]
+        yp[: H - 2 * step, :] = mask[2 * step :, :]
+        yn[2 * step :, :] = mask[: H - 2 * step, :]
+        valid = mask & xp & xn & yp & yn
+
+        ys, xs = np.where(valid)
+        N = len(ys)
+        if N == 0:
+            return None
+
+        nsample = min(nsample, N)
+        idx = np.random.choice(N, nsample, replace=False)
+        xs, ys = xs[idx], ys[idx]
+        s = step
+        X = np.c_[xs, xs + s, xs + s, xs - s, xs - s].T[:, :, None]
+        Y = np.c_[ys, ys + s, ys - s, ys + s, ys - s].T[:, :, None]
+        sample_idx = np.concatenate([Y, X], axis=1)
+
+        nn_idx = np.zeros((5, nsample), dtype="int32")
+        for i in range(nsample):
+            nn_idx[:, i] = mask_idx[
+                sample_idx[:, 0, i], sample_idx[:, 1, i]
+            ]
+        return nn_idx
+
+
+# ---------------------------------------------------------------------------
+# Geometry helpers
+# ---------------------------------------------------------------------------
+
+def rescale_frontoparallel(
+    p_fp: np.ndarray, box_fp: np.ndarray, p_im: np.ndarray
+) -> float:
     """
-    The fronto-parallel image region is rescaled to bring it in 
-    the same approx. size as the target region size.
-
-    p_fp : nx2 coordinates of countour points in the fronto-parallel plane
-    box  : 4x2 coordinates of bounding box of p_fp
-    p_im : nx2 coordinates of countour in the image
-
-    NOTE : p_fp and p are corresponding, i.e. : p_fp[i] ~ p[i]
-
-    Returns the scale 's' to scale the fronto-parallel points by.
+    Compute a uniform scale *s* so that the fronto-parallel contour matches
+    the image-space contour in approximate physical size.
     """
-    l1 = np.linalg.norm(box_fp[1,:]-box_fp[0,:])
-    l2 = np.linalg.norm(box_fp[1,:]-box_fp[2,:])
+    l1 = np.linalg.norm(box_fp[1] - box_fp[0])
+    l2 = np.linalg.norm(box_fp[1] - box_fp[2])
 
-    n0 = np.argmin(np.linalg.norm(p_fp-box_fp[0,:][None,:],axis=1))
-    n1 = np.argmin(np.linalg.norm(p_fp-box_fp[1,:][None,:],axis=1))
-    n2 = np.argmin(np.linalg.norm(p_fp-box_fp[2,:][None,:],axis=1))
+    n0 = int(np.argmin(np.linalg.norm(p_fp - box_fp[0], axis=1)))
+    n1 = int(np.argmin(np.linalg.norm(p_fp - box_fp[1], axis=1)))
+    n2 = int(np.argmin(np.linalg.norm(p_fp - box_fp[2], axis=1)))
 
-    lt1 = np.linalg.norm(p_im[n1,:]-p_im[n0,:])
-    lt2 = np.linalg.norm(p_im[n1,:]-p_im[n2,:])
+    lt1 = np.linalg.norm(p_im[n1] - p_im[n0])
+    lt2 = np.linalg.norm(p_im[n1] - p_im[n2])
 
-    s =  max(lt1/l1,lt2/l2)
-    if not np.isfinite(s):
-        s = 1.0
-    return s
+    s = max(lt1 / max(l1, 1e-9), lt2 / max(l2, 1e-9))
+    return s if np.isfinite(s) else 1.0
 
-def get_text_placement_mask(xyz,mask,plane,pad=2,viz=False):
+
+def get_text_placement_mask(
+    xyz: np.ndarray,
+    mask: np.ndarray,
+    plane: np.ndarray,
+    pad: int = 2,
+    viz: bool = False,
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
     """
-    Returns a binary mask in which text can be placed.
-    Also returns a homography from original image
-    to this rectified mask.
+    Compute a fronto-parallel binary mask and homographies for a surface region.
 
-    XYZ  : (HxWx3) image xyz coordinates
-    MASK : (HxW) : non-zero pixels mark the object mask
-    REGION : DICT output of TextRegions.get_regions
-    PAD : number of pixels to pad the placement-mask by
+    Parameters
+    ----------
+    xyz   : H×W×3 XYZ image coordinates.
+    mask  : H×W boolean occupancy mask for the region.
+    plane : 4-element plane coefficients [a, b, c, d].
+    pad   : padding pixels around the placement mask.
+    viz   : if True, show the mask and contour points.
+
+    Returns
+    -------
+    ``(place_mask, H_img2fp, H_fp2img)`` on success, *None* on failure.
+
+    * ``place_mask`` : H×W uint8 mask (255 = free, 0 = occupied)
+    * ``H_img2fp``  : 3×3 homography from image to fronto-parallel
+    * ``H_fp2img``  : 3×3 homography from fronto-parallel to image
     """
-    contour,hier = cv2.findContours(mask.copy().astype('uint8'),
-                                    mode=cv2.RETR_CCOMP,
-                                    method=cv2.CHAIN_APPROX_SIMPLE)[-2:]
-    contour = [np.squeeze(c).astype('float') for c in contour]
-    #plane = np.array([plane[1],plane[0],plane[2],plane[3]])
-    H,W = mask.shape[:2]
+    contour, hier = cv2.findContours(
+        mask.copy().astype("uint8"),
+        mode=cv2.RETR_CCOMP,
+        method=cv2.CHAIN_APPROX_SIMPLE,
+    )[-2:]
+    contour = [np.squeeze(c).astype("float") for c in contour]
+    H_img, W_img = mask.shape[:2]
 
-    # bring the contour 3d points to fronto-parallel config:
-    pts,pts_fp = [],[]
-    center = np.array([W,H])/2
-    n_front = np.array([0.0,0.0,-1.0])
-    for i in range(len(contour)):
-        cnt_ij = contour[i]
-        xyz = su.DepthCamera.plane2xyz(center, cnt_ij, plane)
-        R = su.rot3d(plane[:3],n_front)
-        xyz = xyz.dot(R.T)
-        pts_fp.append(xyz[:,:2])
+    center = np.array([W_img, H_img]) / 2.0
+    n_front = np.array([0.0, 0.0, -1.0])
+
+    pts, pts_fp = [], []
+    for cnt_ij in contour:
+        xyz_c = su.DepthCamera.plane2xyz(center, cnt_ij, plane)
+        R3 = su.rot3d(plane[:3], n_front)
+        xyz_r = xyz_c.dot(R3.T)
+        pts_fp.append(xyz_r[:, :2])
         pts.append(cnt_ij)
 
-    # unrotate in 2D plane:
-    rect = cv2.minAreaRect(pts_fp[0].copy().astype('float32'))
+    rect = cv2.minAreaRect(pts_fp[0].copy().astype("float32"))
     box = np.array(cv2.boxPoints(rect))
     R2d = su.unrotate2d(box.copy())
-    box = np.vstack([box,box[0,:]]) #close the box for visualization
+    box = np.vstack([box, box[0]])
 
-    mu = np.median(pts_fp[0],axis=0)
-    pts_tmp = (pts_fp[0]-mu[None,:]).dot(R2d.T) + mu[None,:]
-    boxR = (box-mu[None,:]).dot(R2d.T) + mu[None,:]
-    
-    # rescale the unrotated 2d points to approximately
-    # the same scale as the target region:
-    s = rescale_frontoparallel(pts_tmp,boxR,pts[0])
-    boxR *= s
+    mu = np.median(pts_fp[0], axis=0)
+    pts_tmp = (pts_fp[0] - mu[None, :]).dot(R2d.T) + mu[None, :]
+    box_R = (box - mu[None, :]).dot(R2d.T) + mu[None, :]
+
+    s = rescale_frontoparallel(pts_tmp, box_R, pts[0])
+    box_R *= s
     for i in range(len(pts_fp)):
-        pts_fp[i] = s*((pts_fp[i]-mu[None,:]).dot(R2d.T) + mu[None,:])
+        pts_fp[i] = s * ((pts_fp[i] - mu[None, :]).dot(R2d.T) + mu[None, :])
 
-    # paint the unrotated contour points:
-    minxy = -np.min(boxR,axis=0) + pad//2
-    ROW = np.max(ssd.pdist(np.atleast_2d(boxR[:,0]).T))
-    COL = np.max(ssd.pdist(np.atleast_2d(boxR[:,1]).T))
+    minxy = -np.min(box_R, axis=0) + pad // 2
+    ROW = float(np.max(ssd.pdist(np.atleast_2d(box_R[:, 0]).T)))
+    COL = float(np.max(ssd.pdist(np.atleast_2d(box_R[:, 1]).T)))
 
-    place_mask = 255*np.ones((int(np.ceil(COL))+pad, int(np.ceil(ROW))+pad), 'uint8')
+    place_mask = 255 * np.ones(
+        (int(np.ceil(COL)) + pad, int(np.ceil(ROW)) + pad), dtype="uint8"
+    )
 
-    pts_fp_i32 = [(pts_fp[i]+minxy[None,:]).astype('int32') for i in range(len(pts_fp))]
-    cv2.drawContours(place_mask,pts_fp_i32,-1,0,
-                     thickness=cv2.FILLED,
-                     lineType=8,hierarchy=hier)
-    
-    if not TextRegions.filter_rectified((~place_mask).astype('float')/255):
-        return
+    pts_fp_i32 = [
+        (pts_fp[i] + minxy[None, :]).astype("int32") for i in range(len(pts_fp))
+    ]
+    cv2.drawContours(
+        place_mask, pts_fp_i32, -1, 0, thickness=cv2.FILLED, lineType=8, hierarchy=hier
+    )
 
-    # calculate the homography
-    H,_ = cv2.findHomography(pts[0].astype('float32').copy(),
-                             pts_fp_i32[0].astype('float32').copy(),
-                             method=0)
+    if not TextRegions.filter_rectified((~place_mask).astype("float") / 255):
+        return None
 
-    Hinv,_ = cv2.findHomography(pts_fp_i32[0].astype('float32').copy(),
-                                pts[0].astype('float32').copy(),
-                                method=0)
+    H_fwd, _ = cv2.findHomography(
+        pts[0].astype("float32"),
+        pts_fp_i32[0].astype("float32"),
+        method=0,
+    )
+    H_inv, _ = cv2.findHomography(
+        pts_fp_i32[0].astype("float32"),
+        pts[0].astype("float32"),
+        method=0,
+    )
+
     if viz:
-        plt.subplot(1,2,1)
-        plt.imshow(mask)
-        plt.subplot(1,2,2)
-        plt.imshow(~place_mask)
-        for i in range(len(pts_fp_i32)):
-            plt.scatter(pts_fp_i32[i][:,0],pts_fp_i32[i][:,1],
-                        edgecolors='none',facecolor='g',alpha=0.5)
+        _, (ax1, ax2) = plt.subplots(1, 2)
+        ax1.imshow(mask)
+        ax1.set_title("image mask")
+        ax2.imshow(~place_mask)
+        for fp in pts_fp_i32:
+            ax2.scatter(fp[:, 0], fp[:, 1], s=4, c="lime", alpha=0.5)
+        ax2.set_title("fronto-parallel mask")
+        plt.tight_layout()
         plt.show()
 
-    return place_mask,H,Hinv
+    return place_mask, H_fwd, H_inv
 
-def viz_masks(fignum,rgb,seg,depth,label):
-    """
-    img,depth,seg are images of the same size.
-    visualizes depth masks for top NOBJ objects.
-    """
-    def mean_seg(rgb,seg,label):
-        mim = np.zeros_like(rgb)
-        for i in np.unique(seg.flat):
-            mask = seg==i
-            col = np.mean(rgb[mask,:],axis=0)
-            mim[mask,:] = col[None,None,:]
-        mim[seg==0,:] = 0
-        return mim
 
-    mim = mean_seg(rgb,seg,label)
+# ---------------------------------------------------------------------------
+# Visualisation helpers
+# ---------------------------------------------------------------------------
 
-    img = rgb.copy()
-    for i,idx in enumerate(label):
-        mask = seg==idx
-        rgb_rand = (255*np.random.rand(3)).astype('uint8')
-        img[mask] = rgb_rand[None,None,:] 
-
-    #import scipy
-    # scipy.misc.imsave('seg.png', mim)
-    # scipy.misc.imsave('depth.png', depth)
-    # scipy.misc.imsave('txt.png', rgb)
-    # scipy.misc.imsave('reg.png', img)
-
-    plt.close(fignum)
-    plt.figure(fignum)
-    ims = [rgb,mim,depth,img]
-    for i in range(len(ims)):
-        plt.subplot(2,2,i+1)
-        plt.imshow(ims[i])
-    plt.show(block=False)
-
-def viz_regions(img,xyz,seg,planes,labels):
-    """
-    img,depth,seg are images of the same size.
-    visualizes depth masks for top NOBJ objects.
-    """
-    # plot the RGB-D point-cloud:
-    su.plot_xyzrgb(xyz.reshape(-1,3),img.reshape(-1,3))
-
-    # plot the RANSAC-planes at the text-regions:
-    for i,l in enumerate(labels):
-        mask = seg==l
-        xyz_region = xyz[mask,:]
-        su.visualize_plane(xyz_region,np.array(planes[i]))
-
-    mym.view(180,180)
-    mym.orientation_axes()
-    mym.show(True)
- 
-def viz_textbb(fignum,text_im, bb_list,alpha=1.0):
-    """
-    text_im : image containing text
-    bb_list : list of 2x4xn_i boundinb-box matrices
-    """
+def viz_textbb(
+    fignum: int,
+    text_im: np.ndarray,
+    bb_list: List[CharBBArray],
+    alpha: float = 1.0,
+) -> None:
+    """Overlay bounding-box quads on *text_im* (for debugging)."""
     plt.close(fignum)
     plt.figure(fignum)
     plt.imshow(text_im)
-    H,W = text_im.shape[:2]
-    for i in range(len(bb_list)):
-        bbs = bb_list[i]
-        ni = bbs.shape[-1]
-        for j in range(ni):
-            bb = bbs[:,:,j]
-            bb = np.c_[bb,bb[:,0]]
-            plt.plot(bb[0,:], bb[1,:], 'r', linewidth=2, alpha=alpha)
-    plt.gca().set_xlim([0,W-1])
-    plt.gca().set_ylim([H-1,0])
+    H, W = text_im.shape[:2]
+    for bbs in bb_list:
+        for j in range(bbs.shape[-1]):
+            bb = bbs[:, :, j]
+            bb = np.c_[bb, bb[:, 0]]
+            plt.plot(bb[0, :], bb[1, :], "r", linewidth=2, alpha=alpha)
+    plt.xlim(0, W - 1)
+    plt.ylim(H - 1, 0)
     plt.show(block=False)
 
-class RendererV3(object):
 
-    def __init__(self, data_dir, max_time=None):
-        self.text_renderer = tu.RenderFont(data_dir)
-        self.colorizer = Colorize(data_dir)
-        #self.colorizerV2 = colorV2.Colorize(data_dir)
+# ---------------------------------------------------------------------------
+# Main renderer
+# ---------------------------------------------------------------------------
 
-        self.min_char_height = 8 #px
-        self.min_asp_ratio = 0.4 #
+class RendererV3:
+    """
+    End-to-end synthetic text image generator.
 
-        self.max_text_regions = 7
+    Parameters
+    ----------
+    data_dir : path to the ``data/`` directory.
+    cfg      : synthesis configuration; defaults are used if *None*.
+    max_time : per-image time budget in seconds (overrides ``cfg.render.secs_per_img``
+               if provided).
+    """
 
-        self.max_time = max_time
+    def __init__(
+        self,
+        data_dir: str = "data",
+        cfg: Optional[SynthConfig] = None,
+        max_time: Optional[int] = None,
+    ) -> None:
+        self.cfg = cfg or SynthConfig(data_dir=data_dir)
+        self.cfg.data_dir = data_dir
+        self.text_renderer = tu.RenderFont(data_dir, self.cfg.font)
+        self.colorizer = Colorize(data_dir, self.cfg.color)
+        self._region_filter = TextRegions(self.cfg.region)
+        self.max_time = max_time if max_time is not None else self.cfg.render.secs_per_img
 
-    def filter_regions(self,regions,filt):
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+
+    def render_text(
+        self,
+        rgb: np.ndarray,
+        depth: np.ndarray,
+        seg: np.ndarray,
+        area: np.ndarray,
+        label: np.ndarray,
+        ninstance: int = 1,
+        viz: bool = False,
+    ) -> List[Dict]:
         """
-        filt : boolean list of regions to keep.
-        """
-        idx = np.arange(len(filt))[filt]
-        for k in regions.keys():
-            regions[k] = [regions[k][i] for i in idx]
-        return regions
+        Generate *ninstance* synthetic text overlays for one background image.
 
-    def filter_for_placement(self,xyz,seg,regions):
-        filt = np.zeros(len(regions['label'])).astype('bool')
-        masks,Hs,Hinvs = [],[], []
-        for idx,l in enumerate(regions['label']):
-            res = get_text_placement_mask(xyz,seg==l,regions['coeff'][idx],pad=2)
-            if res is not None:
-                mask,H,Hinv = res
-                masks.append(mask)
-                Hs.append(H)
-                Hinvs.append(Hinv)
-                filt[idx] = True
-        regions = self.filter_regions(regions,filt)
-        regions['place_mask'] = masks
-        regions['homography'] = Hs
-        regions['homography_inv'] = Hinvs
+        Parameters
+        ----------
+        rgb       : H×W×3 uint8 RGB image.
+        depth     : H×W float depth map.
+        seg       : H×W integer segmentation map.
+        area      : pixel count per region.
+        label     : segment labels (parallel to *area*).
+        ninstance : number of independent text placements to produce.
+        viz       : if True, show intermediate visualisations.
 
-        return regions
+        Returns
+        -------
+        List of dicts (one per instance), each containing:
 
-    def warpHomography(self,src_mat,H,dst_size):
-        dst_mat = cv2.warpPerspective(src_mat, H, dst_size,
-                                      flags=cv2.WARP_INVERSE_MAP|cv2.INTER_LINEAR)
-        return dst_mat
+        * ``'img'``    : H×W×3 uint8 composited image
+        * ``'charBB'`` : 2×4×n float32 character bounding-box quads
+        * ``'wordBB'`` : 2×4×m float32 word bounding-box quads
+        * ``'txt'``    : list of placed text strings
 
-    def homographyBB(self, bbs, H, offset=None):
-        """
-        Apply homography transform to bounding-boxes.
-        BBS: 2 x 4 x n matrix  (2 coordinates, 4 points, n bbs).
-        Returns the transformed 2x4xn bb-array.
-
-        offset : a 2-tuple (dx,dy), added to points before transfomation.
-        """
-        eps = 1e-16
-        # check the shape of the BB array:
-        t,f,n = bbs.shape
-        assert (t==2) and (f==4)
-
-        # append 1 for homogenous coordinates:
-        bbs_h = np.reshape(np.r_[bbs, np.ones((1,4,n))], (3,4*n), order='F')
-        if offset != None:
-            bbs_h[:2,:] += np.array(offset)[:,None]
-
-        # perpective:
-        bbs_h = H.dot(bbs_h)
-        bbs_h /= (bbs_h[2,:]+eps)
-
-        bbs_h = np.reshape(bbs_h, (3,4,n), order='F')
-        return bbs_h[:2,:,:]
-
-    def bb_filter(self,bb0,bb,text):
-        """
-        Ensure that bounding-boxes are not too distorted
-        after perspective distortion.
-
-        bb0 : 2x4xn martrix of BB coordinates before perspective
-        bb  : 2x4xn matrix of BB after perspective
-        text: string of text -- for excluding symbols/punctuations.
-        """
-        h0 = np.linalg.norm(bb0[:,3,:] - bb0[:,0,:], axis=0)
-        w0 = np.linalg.norm(bb0[:,1,:] - bb0[:,0,:], axis=0)
-        hw0 = np.c_[h0,w0]
-
-        h = np.linalg.norm(bb[:,3,:] - bb[:,0,:], axis=0)
-        w = np.linalg.norm(bb[:,1,:] - bb[:,0,:], axis=0)
-        hw = np.c_[h,w]
-
-        # remove newlines and spaces:
-        text = ''.join(text.split())
-        assert len(text)==bb.shape[-1]
-
-        alnum = np.array([ch.isalnum() for ch in text])
-        hw0 = hw0[alnum,:]
-        hw = hw[alnum,:]
-
-        min_h0, min_h = np.min(hw0[:,0]), np.min(hw[:,0])
-        asp0, asp = hw0[:,0]/hw0[:,1], hw[:,0]/hw[:,1]
-        asp0, asp = np.median(asp0), np.median(asp)
-
-        asp_ratio = asp/asp0
-        is_good = ( min_h > self.min_char_height
-                    and asp_ratio > self.min_asp_ratio
-                    and asp_ratio < 1.0/self.min_asp_ratio)
-        return is_good
-
-
-    def get_min_h(selg, bb, text):
-        # find min-height:
-        h = np.linalg.norm(bb[:,3,:] - bb[:,0,:], axis=0)
-        # remove newlines and spaces:
-        text = ''.join(text.split())
-        assert len(text)==bb.shape[-1]
-
-        alnum = np.array([ch.isalnum() for ch in text])
-        h = h[alnum]
-        return np.min(h)
-
-
-    def feather(self, text_mask, min_h):
-        # determine the gaussian-blur std:
-        if min_h <= 15 :
-            bsz = 0.25
-            ksz=1
-        elif 15 < min_h < 30:
-            bsz = max(0.30, 0.5 + 0.1*np.random.randn())
-            ksz = 3
-        else:
-            bsz = max(0.5, 1.5 + 0.5*np.random.randn())
-            ksz = 5
-        return cv2.GaussianBlur(text_mask,(ksz,ksz),bsz)
-
-    def place_text(self,rgb,collision_mask,H,Hinv):
-        font = self.text_renderer.font_state.sample()
-        font = self.text_renderer.font_state.init_font(font)
-
-        render_res = self.text_renderer.render_sample(font,collision_mask)
-        if render_res is None: # rendering not successful
-            return #None
-        else:
-            text_mask,loc,bb,text = render_res
-
-        # update the collision mask with text:
-        collision_mask += (255 * (text_mask>0)).astype('uint8')
-
-        # warp the object mask back onto the image:
-        text_mask_orig = text_mask.copy()
-        bb_orig = bb.copy()
-        text_mask = self.warpHomography(text_mask,H,rgb.shape[:2][::-1])
-        bb = self.homographyBB(bb,Hinv)
-
-        if not self.bb_filter(bb_orig,bb,text):
-            #warn("bad charBB statistics")
-            return #None
-
-        # get the minimum height of the character-BB:
-        min_h = self.get_min_h(bb,text)
-
-        #feathering:
-        text_mask = self.feather(text_mask, min_h)
-
-        im_final = self.colorizer.color(rgb,[text_mask],np.array([min_h]))
-
-        return im_final, text, bb, collision_mask
-
-
-    def get_num_text_regions(self, nregions):
-        #return nregions
-        nmax = min(self.max_text_regions, nregions)
-        if np.random.rand() < 0.10:
-            rnd = np.random.rand()
-        else:
-            rnd = np.random.beta(5.0,1.0)
-        return int(np.ceil(nmax * rnd))
-
-    def char2wordBB(self, charBB, text):
-        """
-        Converts character bounding-boxes to word-level
-        bounding-boxes.
-
-        charBB : 2x4xn matrix of BB coordinates
-        text   : the text string
-
-        output : 2x4xm matrix of BB coordinates,
-                 where, m == number of words.
-        """
-        wrds = text.split()
-        bb_idx = np.r_[0, np.cumsum([len(w) for w in wrds])]
-        wordBB = np.zeros((2,4,len(wrds)), 'float32')
-        
-        for i in range(len(wrds)):
-            cc = charBB[:,:,bb_idx[i]:bb_idx[i+1]]
-
-            # fit a rotated-rectangle:
-            # change shape from 2x4xn_i -> (4*n_i)x2
-            cc = np.squeeze(np.concatenate(np.dsplit(cc,cc.shape[-1]),axis=1)).T.astype('float32')
-            rect = cv2.minAreaRect(cc.copy())
-            box = np.array(cv2.boxPoints(rect))
-
-            # find the permutation of box-coordinates which
-            # are "aligned" appropriately with the character-bb.
-            # (exhaustive search over all possible assignments):
-            cc_tblr = np.c_[cc[0,:],
-                            cc[-3,:],
-                            cc[-2,:],
-                            cc[3,:]].T
-            perm4 = np.array(list(itertools.permutations(np.arange(4))))
-            dists = []
-            for pidx in range(perm4.shape[0]):
-                d = np.sum(np.linalg.norm(box[perm4[pidx],:]-cc_tblr,axis=1))
-                dists.append(d)
-            wordBB[:,:,i] = box[perm4[np.argmin(dists)],:].T
-
-        return wordBB
-
-
-    def render_text(self,rgb,depth,seg,area,label,ninstance=1,viz=False):
-        """
-        rgb   : HxWx3 image rgb values (uint8)
-        depth : HxW depth values (float)
-        seg   : HxW segmentation region masks
-        area  : number of pixels in each region
-        label : region labels == unique(seg) / {0}
-               i.e., indices of pixels in SEG which
-               constitute a region mask
-        ninstance : no of times image should be
-                    used to place text.
-
-        @return:
-            res : a list of dictionaries, one for each of 
-                  the image instances.
-                  Each dictionary has the following structure:
-                      'img' : rgb-image with text on it.
-                      'bb'  : 2x4xn matrix of bounding-boxes
-                              for each character in the image.
-                      'txt' : a list of strings.
-
-                  The correspondence b/w bb and txt is that
-                  i-th non-space white-character in txt is at bb[:,:,i].
-            
-            If there's an error in pre-text placement, for e.g. if there's 
-            no suitable region for text placement, an empty list is returned.
+        An empty list is returned if no suitable regions are found.
         """
         try:
-            # depth -> xyz
             xyz = su.DepthCamera.depth2xyz(depth)
-            
-            # find text-regions:
-            regions = TextRegions.get_regions(xyz,seg,area,label)
-
-            # find the placement mask and homographies:
-            regions = self.filter_for_placement(xyz,seg,regions)
-
-            # finally place some text:
-            nregions = len(regions['place_mask'])
-            if nregions < 1: # no good region to place text on
+            regions = self._region_filter.get_regions(xyz, seg, area, label)
+            regions = self._filter_for_placement(xyz, seg, regions)
+            nregions = len(regions.get("place_mask", []))
+            if nregions < 1:
                 return []
-        except:
-            # failure in pre-text placement
-            #import traceback
-            traceback.print_exc()
+        except Exception:
+            logger.debug("Pre-placement failure:\n%s", traceback.format_exc())
             return []
 
-        res = []
+        results = []
         for i in range(ninstance):
-            place_masks = copy.deepcopy(regions['place_mask'])
+            place_masks = copy.deepcopy(regions["place_mask"])
+            logger.debug("Rendering instance %d / %d", i + 1, ninstance)
 
-            print (colorize(Color.CYAN, " ** instance # : %d"%i))
+            m = self._get_num_text_regions(nregions)
+            region_pool = np.arange(min(2 * m, nregions))
+            np.random.shuffle(region_pool)
+            reg_idx = region_pool[:m]
 
-            idict = {'img':[], 'charBB':None, 'wordBB':None, 'txt':None}
-
-            m = self.get_num_text_regions(nregions)#np.arange(nregions)#min(nregions, 5*ninstance*self.max_text_regions))
-            reg_idx = np.arange(min(2*m,nregions))
-            np.random.shuffle(reg_idx)
-            reg_idx = reg_idx[:m]
-
-            placed = False
             img = rgb.copy()
-            itext = []
-            ibb = []
+            texts: List[str] = []
+            char_bbs: List[CharBBArray] = []
 
-            # process regions: 
-            num_txt_regions = len(reg_idx)
-            NUM_REP = 5 # re-use each region three times:
-            reg_range = np.arange(NUM_REP * num_txt_regions) % num_txt_regions
-            for idx in reg_range:
+            NUM_REP = 5
+            for idx in np.arange(NUM_REP * len(reg_idx)) % len(reg_idx):
                 ireg = reg_idx[idx]
                 try:
                     if self.max_time is None:
-                        txt_render_res = self.place_text(img,place_masks[ireg],
-                                                         regions['homography'][ireg],
-                                                         regions['homography_inv'][ireg])
+                        result = self.place_text(
+                            img,
+                            place_masks[ireg],
+                            regions["homography"][ireg],
+                            regions["homography_inv"][ireg],
+                        )
                     else:
                         with time_limit(self.max_time):
-                            txt_render_res = self.place_text(img,place_masks[ireg],
-                                                             regions['homography'][ireg],
-                                                             regions['homography_inv'][ireg])
-                except TimeoutException as msg:
-                    print (msg)
+                            result = self.place_text(
+                                img,
+                                place_masks[ireg],
+                                regions["homography"][ireg],
+                                regions["homography_inv"][ireg],
+                            )
+                except TimeoutException:
+                    logger.debug("Timed out placing text on region %d", ireg)
                     continue
-                except:
-                    traceback.print_exc()
-                    # some error in placing text on the region
+                except Exception:
+                    logger.debug(
+                        "Error placing text:\n%s", traceback.format_exc()
+                    )
                     continue
 
-                if txt_render_res is not None:
-                    placed = True
-                    img,text,bb,collision_mask = txt_render_res
-                    # update the region collision mask:
-                    place_masks[ireg] = collision_mask
-                    # store the result:
-                    itext.append(text)
-                    ibb.append(bb)
+                if result is not None:
+                    img, text, bb, place_masks[ireg] = result
+                    texts.append(text)
+                    char_bbs.append(bb)
 
-            if  placed:
-                # at least 1 word was placed in this instance:
-                idict['img'] = img
-                idict['txt'] = itext
-                idict['charBB'] = np.concatenate(ibb, axis=2)
-                idict['wordBB'] = self.char2wordBB(idict['charBB'].copy(), ' '.join(itext))
-                res.append(idict.copy())
+            if texts:
+                char_bb_all = np.concatenate(char_bbs, axis=2)
+                word_bb = self.char2wordBB(char_bb_all.copy(), " ".join(texts))
+                results.append(
+                    {
+                        "img": img,
+                        "charBB": char_bb_all,
+                        "wordBB": word_bb,
+                        "txt": texts,
+                    }
+                )
                 if viz:
-                    viz_textbb(1,img, [idict['wordBB']], alpha=1.0)
-                    viz_masks(2,img,seg,depth,regions['label'])
-                    # viz_regions(rgb.copy(),xyz,seg,regions['coeff'],regions['label'])
-                    if i < ninstance-1:
-                        raw_input(colorize(Color.BLUE,'continue?',True))                    
-        return res
+                    viz_textbb(1, img, [word_bb], alpha=1.0)
+                    if i < ninstance - 1:
+                        input("Press Enter to continue…")
+
+        return results
+
+    def place_text(
+        self,
+        rgb: np.ndarray,
+        collision_mask: np.ndarray,
+        H: np.ndarray,
+        Hinv: np.ndarray,
+    ) -> Optional[Tuple[np.ndarray, str, CharBBArray, np.ndarray]]:
+        """
+        Render one text instance and composite it onto *rgb*.
+
+        Parameters
+        ----------
+        rgb            : H×W×3 background image (may already have text).
+        collision_mask : H×W uint8 occupancy mask (255 = occupied).
+        H              : 3×3 image→fronto-parallel homography.
+        Hinv           : 3×3 fronto-parallel→image homography.
+
+        Returns
+        -------
+        ``(composited_img, text, charBB, updated_collision_mask)`` or *None*.
+        """
+        font = self.text_renderer.font_state.sample()
+        font = self.text_renderer.font_state.init_font(font)
+
+        render_res = self.text_renderer.render_sample(font, collision_mask)
+        if render_res is None:
+            return None
+
+        text_mask, loc, bb, text = render_res
+
+        # Update collision mask
+        collision_mask = collision_mask + (255 * (text_mask > 0)).astype("uint8")
+
+        # Warp text mask and bounding boxes back to image space
+        bb_fp = bb.copy()
+        text_mask_img = self._warp_homography(
+            text_mask, H, rgb.shape[:2][::-1]
+        )
+        bb_img = self._homography_bb(bb, Hinv)
+
+        if not self._bb_filter(bb_fp, bb_img, text):
+            return None
+
+        min_h = self._get_min_char_h(bb_img, text)
+        text_mask_img = self._feather(text_mask_img, min_h)
+        im_final = self.colorizer.color(rgb, [text_mask_img], np.array([min_h]))
+
+        return im_final, text, bb_img, collision_mask
+
+    # ------------------------------------------------------------------
+    # Word-level bounding boxes
+    # ------------------------------------------------------------------
+
+    def char2wordBB(self, char_bb: CharBBArray, text: str) -> CharBBArray:
+        """
+        Aggregate per-character bounding boxes into word-level quads.
+
+        Parameters
+        ----------
+        char_bb : 2×4×n array of character quads.
+        text    : the full text string (spaces separate words).
+
+        Returns
+        -------
+        2×4×m float32 array, one quad per word.
+        """
+        words = text.split()
+        # Count non-whitespace characters per word (matches what render stores)
+        char_counts = [sum(1 for ch in w if not ch.isspace()) for w in words]
+        bb_idx = np.r_[0, np.cumsum(char_counts)]
+        word_bb = np.zeros((2, 4, len(words)), dtype="float32")
+
+        for i, word in enumerate(words):
+            cc = char_bb[:, :, bb_idx[i] : bb_idx[i + 1]]
+            if cc.shape[-1] == 0:
+                continue
+
+            # Flatten all corner points for this word: shape (N, 2)
+            cc_pts = cc.reshape(2, -1).T.astype("float32")
+            rect = cv2.minAreaRect(cc_pts)
+            box = np.array(cv2.boxPoints(rect))  # (4, 2)
+
+            # Sort corners geometrically: TL, TR, BR, BL
+            word_bb[:, :, i] = self._order_corners(box).T
+
+        return word_bb
+
+    # ------------------------------------------------------------------
+    # Internal helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _order_corners(box: np.ndarray) -> np.ndarray:
+        """
+        Sort 4 box corners into (top-left, top-right, bottom-right, bottom-left)
+        order without an exhaustive permutation search.
+
+        Uses the classic sum/difference trick:
+        - TL has the smallest (x + y)
+        - BR has the largest (x + y)
+        - TR has the smallest (y − x)
+        - BL has the largest (y − x)
+
+        Returns
+        -------
+        (4, 2) array of ordered corners.
+        """
+        pts = box.copy()
+        sums = pts[:, 0] + pts[:, 1]
+        diffs = pts[:, 1] - pts[:, 0]
+
+        ordered = np.zeros((4, 2), dtype="float32")
+        ordered[0] = pts[np.argmin(sums)]   # top-left
+        ordered[2] = pts[np.argmax(sums)]   # bottom-right
+        ordered[1] = pts[np.argmin(diffs)]  # top-right
+        ordered[3] = pts[np.argmax(diffs)]  # bottom-left
+        return ordered
+
+    def _filter_for_placement(
+        self, xyz: np.ndarray, seg: np.ndarray, regions: RegionDict
+    ) -> RegionDict:
+        """Compute fronto-parallel masks and homographies for each region."""
+        valid = np.zeros(len(regions["label"]), dtype=bool)
+        masks, Hs, Hinvs = [], [], []
+
+        for idx, seg_label in enumerate(regions["label"]):
+            res = get_text_placement_mask(
+                xyz, seg == seg_label, regions["coeff"][idx], pad=2
+            )
+            if res is not None:
+                mask, H, Hinv = res
+                masks.append(mask)
+                Hs.append(H)
+                Hinvs.append(Hinv)
+                valid[idx] = True
+
+        filtered: RegionDict = {
+            k: [v for v, keep in zip(regions[k], valid) if keep]
+            for k in regions
+        }
+        filtered["place_mask"] = masks
+        filtered["homography"] = Hs
+        filtered["homography_inv"] = Hinvs
+        return filtered
+
+    def _warp_homography(
+        self, src: np.ndarray, H: np.ndarray, dst_size: Tuple[int, int]
+    ) -> np.ndarray:
+        return cv2.warpPerspective(
+            src, H, dst_size, flags=cv2.WARP_INVERSE_MAP | cv2.INTER_LINEAR
+        )
+
+    def _homography_bb(
+        self,
+        bbs: CharBBArray,
+        H: np.ndarray,
+        offset: Optional[Tuple[float, float]] = None,
+    ) -> CharBBArray:
+        """
+        Apply homography *H* to a 2×4×n bounding-box array.
+
+        Parameters
+        ----------
+        bbs    : 2×4×n array.
+        H      : 3×3 homography matrix.
+        offset : optional ``(dx, dy)`` translation applied before transform.
+        """
+        eps = 1e-16
+        _, _, n = bbs.shape
+
+        # Homogeneous coordinates: (3, 4*n)
+        bbs_h = np.reshape(
+            np.r_[bbs, np.ones((1, 4, n))], (3, 4 * n), order="F"
+        )
+        if offset is not None:
+            bbs_h[:2, :] += np.array(offset)[:, None]
+
+        bbs_h = H.dot(bbs_h)
+        bbs_h /= bbs_h[2:3, :] + eps
+        return np.reshape(bbs_h[:2, :], (2, 4, n), order="F")
+
+    def _bb_filter(
+        self, bb0: CharBBArray, bb: CharBBArray, text: str
+    ) -> bool:
+        """
+        Return True iff the perspective-warped bounding boxes are not too
+        distorted relative to their fronto-parallel counterparts.
+        """
+        cfg = self.cfg.render
+        text_stripped = "".join(text.split())
+        assert len(text_stripped) == bb.shape[-1], (
+            f"charBB count ({bb.shape[-1]}) != stripped text length ({len(text_stripped)})"
+        )
+
+        alnum = np.array([ch.isalnum() for ch in text_stripped])
+        if not np.any(alnum):
+            return False
+
+        h0 = np.linalg.norm(bb0[:, 3, :] - bb0[:, 0, :], axis=0)[alnum]
+        w0 = np.linalg.norm(bb0[:, 1, :] - bb0[:, 0, :], axis=0)[alnum]
+        h = np.linalg.norm(bb[:, 3, :] - bb[:, 0, :], axis=0)[alnum]
+        w = np.linalg.norm(bb[:, 1, :] - bb[:, 0, :], axis=0)[alnum]
+
+        min_h = float(np.min(h))
+        asp0 = float(np.median(h0 / np.maximum(w0, 1e-6)))
+        asp = float(np.median(h / np.maximum(w, 1e-6)))
+        asp_ratio = asp / max(asp0, 1e-6)
+
+        return (
+            min_h > cfg.min_char_height
+            and cfg.min_asp_ratio < asp_ratio < 1.0 / cfg.min_asp_ratio
+        )
+
+    def _get_min_char_h(self, bb: CharBBArray, text: str) -> float:
+        """Return the height of the smallest alphanumeric character."""
+        text_stripped = "".join(text.split())
+        alnum = np.array([ch.isalnum() for ch in text_stripped])
+        h = np.linalg.norm(bb[:, 3, :] - bb[:, 0, :], axis=0)
+        return float(np.min(h[alnum])) if np.any(alnum) else 1.0
+
+    def _feather(self, text_mask: np.ndarray, min_h: float) -> np.ndarray:
+        """Apply Gaussian blur to soften text mask edges."""
+        if min_h <= 15:
+            bsz, ksz = 0.25, 1
+        elif min_h < 30:
+            bsz = float(max(0.30, 0.5 + 0.1 * np.random.randn()))
+            ksz = 3
+        else:
+            bsz = float(max(0.5, 1.5 + 0.5 * np.random.randn()))
+            ksz = 5
+        return cv2.GaussianBlur(text_mask, (ksz, ksz), bsz)
+
+    def _get_num_text_regions(self, nregions: int) -> int:
+        """Sample the number of text regions to use (biased toward more)."""
+        nmax = min(self.cfg.render.max_text_regions, nregions)
+        rnd = (
+            np.random.rand()
+            if np.random.rand() < 0.10
+            else float(np.random.beta(5.0, 1.0))
+        )
+        return max(1, int(np.ceil(nmax * rnd)))

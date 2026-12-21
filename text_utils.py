@@ -1,668 +1,938 @@
-from __future__ import division
-import numpy as np
-import matplotlib.pyplot as plt 
-import scipy.io as sio
+"""
+Text rendering utilities for SynthText.
+
+Responsible for:
+- Sampling text from a newsgroup corpus (``TextSource``)
+- Modelling font state and converting pixel heights to point sizes (``FontState``)
+- Rasterising text into alpha masks with per-character bounding boxes (``RenderFont``)
+
+Character bounding boxes are returned as proper rotated quads for curved text,
+matching the visual tilt of each glyph on the curved baseline.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import os
 import os.path as osp
-import random, os
+import pickle
+import random
+from functools import lru_cache
+from typing import Dict, List, Optional, Tuple
+
 import cv2
-#import cPickle as cp
-import _pickle as cp
+import numpy as np
+import pygame
+import pygame.locals
 import scipy.signal as ssig
 import scipy.stats as sstat
-import pygame, pygame.locals
-from pygame import freetype
-#import Image
 from PIL import Image
-import math
-from common import *
-import pickle
+from pygame import freetype
 
-def sample_weighted(p_dict):
-    ps = list(p_dict.keys())
-    return p_dict[np.random.choice(ps,p=ps)]
+from config import FontConfig
 
-def move_bb(bbs, t):
-    """
-    Translate the bounding-boxes in by t_x,t_y.
-    BB : 2x4xn
-    T  : 2-long np.array
-    """
-    return bbs + t[:,None,None]
+logger = logging.getLogger(__name__)
 
-def crop_safe(arr, rect, bbs=[], pad=0):
-    """
-    ARR : arr to crop
-    RECT: (x,y,w,h) : area to crop to
-    BBS : nx4 xywh format bounding-boxes
-    PAD : percentage to pad
+# ---------------------------------------------------------------------------
+# Type aliases
+# ---------------------------------------------------------------------------
 
-    Does safe cropping. Returns the cropped rectangle and
-    the adjusted bounding-boxes
+# 2×4×n array: axis 0 = (x, y), axis 1 = 4 corners, axis 2 = n characters
+CharBBArray = np.ndarray
+
+
+# ---------------------------------------------------------------------------
+# Utility functions
+# ---------------------------------------------------------------------------
+
+def sample_weighted(options: Dict[str, float]) -> str:
     """
-    rect = np.array(rect)
-    rect[:2] -= pad
-    rect[2:] += 2*pad
-    v0 = [max(0,rect[0]), max(0,rect[1])]
-    v1 = [min(arr.shape[0], rect[0]+rect[2]), min(arr.shape[1], rect[1]+rect[3])]
-    arr = arr[v0[0]:v1[0],v0[1]:v1[1],...]
+    Sample a key from *options* where each **value** is its probability.
+
+    Parameters
+    ----------
+    options : dict mapping label → probability (values must sum to ≈ 1.0).
+
+    Returns
+    -------
+    Sampled label string.
+
+    Notes
+    -----
+    Probabilities are re-normalised defensively so minor floating-point
+    drift (e.g. 0.25 + 0.25 + 0.50 = 1.0000000000000002) never crashes.
+    """
+    keys = list(options.keys())
+    probs = np.array(list(options.values()), dtype="float64")
+    probs /= probs.sum()
+    return str(np.random.choice(keys, p=probs))
+
+
+def move_bb(bbs: CharBBArray, t: np.ndarray) -> CharBBArray:
+    """
+    Translate a 2×4×n bounding-box array by vector *t* (shape ``(2,)``).
+    """
+    return bbs + t[:, None, None]
+
+
+def crop_safe(
+    arr: np.ndarray,
+    rect: pygame.Rect,
+    bbs: np.ndarray,
+    pad: int = 0,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Crop *arr* to *rect* (padded by *pad* pixels) and adjust bounding boxes.
+
+    Parameters
+    ----------
+    arr  : 2-D array to crop (e.g. alpha channel from a pygame surface).
+    rect : pygame.Rect — the crop window before padding.
+    bbs  : n×4 bounding-box array in ``(x, y, w, h)`` format.
+    pad  : extra pixels added around the crop window on every side.
+
+    Returns
+    -------
+    ``(cropped_arr, adjusted_bbs)``
+    """
+    x0 = max(0, rect.x - pad)
+    y0 = max(0, rect.y - pad)
+    x1 = min(arr.shape[0], rect.x + rect.width + pad)
+    y1 = min(arr.shape[1], rect.y + rect.height + pad)
+
+    arr = arr[x0:x1, y0:y1, ...]
+
     if len(bbs) > 0:
-        for i in range(len(bbs)):
-            bbs[i,0] -= v0[0]
-            bbs[i,1] -= v0[1]
-        return arr, bbs
-    else:
-        return arr
+        bbs = bbs.copy()
+        bbs[:, 0] -= x0
+        bbs[:, 1] -= y0
+
+    return arr, bbs
 
 
-class BaselineState(object):
-    curve = lambda this, a: lambda x: a*x*x
-    differential = lambda this, a: lambda x: 2*a*x
-    a = [0.50, 0.05]
+# ---------------------------------------------------------------------------
+# Character-quad geometry
+# ---------------------------------------------------------------------------
 
-    def get_sample(self):
+def _build_char_quad(
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    angle_deg: float = 0.0,
+) -> np.ndarray:
+    """
+    Build a 2×4 quad for one character bounding box.
+
+    For ``angle_deg == 0`` this produces an axis-aligned rectangle.
+    For curved text each corner is rotated around the box centre by
+    *angle_deg* degrees, giving a tight polygon that matches the glyph tilt.
+
+    Corner order: top-left → top-right → bottom-right → bottom-left.
+
+    Parameters
+    ----------
+    x, y       : top-left of the axis-aligned bounding box.
+    w, h       : width and height of the bounding box.
+    angle_deg  : clockwise rotation of the character in degrees.
+
+    Returns
+    -------
+    ``np.ndarray`` of shape ``(2, 4)`` — row 0 is x-coords, row 1 is y-coords.
+    """
+    cx = x + w / 2.0
+    cy = y + h / 2.0
+    hw = w / 2.0
+    hh = h / 2.0
+    a = math.radians(angle_deg)
+    cos_a = math.cos(a)
+    sin_a = math.sin(a)
+
+    # Offsets from centre: TL, TR, BR, BL
+    offsets = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)]
+    corners = np.array(
+        [
+            [cx + dx * cos_a - dy * sin_a, cy + dx * sin_a + dy * cos_a]
+            for dx, dy in offsets
+        ],
+        dtype="float32",
+    )  # shape (4, 2)
+    return corners.T  # shape (2, 4)
+
+
+# ---------------------------------------------------------------------------
+# Curved baseline state
+# ---------------------------------------------------------------------------
+
+class BaselineState:
+    """Models a curved text baseline as a quadratic arc."""
+
+    _a_mean: float = 0.50
+    _a_std: float = 0.05
+
+    def get_sample(self) -> Dict:
         """
-        Returns the functions for the curve and differential for a and b
-        """
-        sgn = 1.0
-        if np.random.rand() < 0.5:
-            sgn = -1
+        Return ``{'curve': f(x), 'diff': f'(x)}`` for a random quadratic.
 
-        a = self.a[1]*np.random.randn() + sgn*self.a[0]
+        The sign of *a* is randomised so curves go up or down with equal
+        probability.
+        """
+        sign = 1.0 if np.random.rand() >= 0.5 else -1.0
+        a = self._a_std * np.random.randn() + sign * self._a_mean
         return {
-            'curve': self.curve(a),
-            'diff': self.differential(a),
+            "curve": lambda x, _a=a: _a * x * x,
+            "diff": lambda x, _a=a: 2 * _a * x,
         }
 
-class RenderFont(object):
+
+# ---------------------------------------------------------------------------
+# Font renderer
+# ---------------------------------------------------------------------------
+
+class RenderFont:
     """
-    Outputs a rasterized font sample.
-        Output is a binary mask matrix cropped closesly with the font.
-        Also, outputs ground-truth bounding boxes and text string
+    Rasterises text samples into alpha masks with per-character bounding boxes.
+
+    Parameters
+    ----------
+    data_dir : Path to the ``data/`` directory.
+    cfg      : Font configuration; defaults are used if *None*.
     """
 
-    def __init__(self, data_dir='data'):
-        # distribution over the type of text:
-        # whether to get a single word, paragraph or a line:
-        self.p_text = {0.0 : 'WORD',
-                       0.0 : 'LINE',
-                       1.0 : 'PARA'}
+    def __init__(
+        self,
+        data_dir: str = "data",
+        cfg: Optional[FontConfig] = None,
+    ) -> None:
+        self.cfg = cfg or FontConfig()
+        self.data_dir = data_dir
 
-        ## TEXT PLACEMENT PARAMETERS:
-        self.f_shrink = 0.90
-        self.max_shrink_trials = 5 # 0.9^5 ~= 0.6
-        # the minimum number of characters that should fit in a mask
-        # to define the maximum font height.
-        self.min_nchar = 2
-        self.min_font_h = 16 #px : 0.6*12 ~ 7px <= actual minimum height
-        self.max_font_h = 120 #px
-        self.p_flat = 0.10
+        # Text-type sampling distribution: label → probability
+        self.p_text: Dict[str, float] = {
+            "WORD": self.cfg.p_word,
+            "LINE": self.cfg.p_line,
+            "PARA": self.cfg.p_para,
+        }
 
-        # curved baseline:
-        self.p_curved = 1.0
-        self.baselinestate = BaselineState()
-
-        # text-source : gets english text:
-        self.text_source = TextSource(min_nchar=self.min_nchar,
-                                      fn=osp.join(data_dir,'newsgroup/newsgroup.txt'))
-
-        # get font-state object:
+        self._baseline_state = BaselineState()
+        self.text_source = TextSource(
+            min_nchar=self.cfg.min_nchar,
+            fn=osp.join(data_dir, "newsgroup", "newsgroup.txt"),
+        )
         self.font_state = FontState(data_dir)
 
         pygame.init()
 
-    def render_multiline(self,font,text):
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+
+    def render_sample(
+        self,
+        font: freetype.Font,
+        mask: np.ndarray,
+    ) -> Optional[Tuple[np.ndarray, np.ndarray, CharBBArray, str]]:
         """
-        renders multiline TEXT on the pygame surface SURF with the
-        font style FONT.
-        A new line in text is denoted by \n, no other characters are 
-        escaped. Other forms of white-spaces should be converted to space.
+        Place a randomly sampled text string on *mask*.
 
-        returns the updated surface, words and the character bounding boxes.
+        *mask* encodes occupied pixels as 255 and free pixels as 0.
+
+        Returns
+        -------
+        ``(text_mask, location, charBB, text)`` on success, ``None`` on failure.
+
+        * ``text_mask`` : H×W uint8 alpha mask
+        * ``location``  : ``(row, col)`` placement origin
+        * ``charBB``    : 2×4×n quad array, one quad per non-space character
+        * ``text``      : the rendered text string
         """
-        # get the number of lines
-        lines = text.split('\n')
-        lengths = [len(l) for l in lines]
+        H, W = self._robust_hw(mask)
+        f_asp = self.font_state.get_aspect_ratio(font)
 
-        # font parameters:
-        line_spacing = font.get_sized_height() + 1
-        
-        # initialize the surface to proper size:
-        line_bounds = font.get_rect(lines[np.argmax(lengths)])
-        fsize = (round(2.0*line_bounds.width), round(1.25*line_spacing*len(lines)))
-        surf = pygame.Surface(fsize, pygame.locals.SRCALPHA, 32)
+        max_font_h = min(
+            0.9 * H,
+            (1.0 / max(f_asp, 1e-6)) * W / (self.cfg.min_nchar + 1),
+            float(self.cfg.max_font_h),
+        )
+        if max_font_h < self.cfg.min_font_h:
+            return None
 
-        bbs = []
-        space = font.get_rect('O')
-        x, y = 0, 0
-        for l in lines:
-            x = 0 # carriage-return
-            y += line_spacing # line-feed
+        for _ in range(self.cfg.max_shrink_trials):
+            if max_font_h < self.cfg.min_font_h:
+                break
 
-            for ch in l: # render each character
-                if ch.isspace(): # just shift
-                    x += space.width
-                else:
-                    # render the character
-                    ch_bounds = font.render_to(surf, (x,y), ch)
-                    ch_bounds.x = x + ch_bounds.x
-                    ch_bounds.y = y - ch_bounds.y
-                    x += ch_bounds.width
-                    bbs.append(np.array(ch_bounds))
+            f_h_px = self._sample_font_height_px(self.cfg.min_font_h, max_font_h)
+            f_h = self.font_state.get_font_size(font, f_h_px)
+            max_font_h = f_h_px
+            font.size = f_h
 
-        # get the union of characters for cropping:
-        r0 = pygame.Rect(bbs[0])
-        rect_union = r0.unionall(bbs)
-
-        # get the words:
-        words = ' '.join(text.split())
-
-        # crop the surface to fit the text:
-        bbs = np.array(bbs)
-        surf_arr, bbs = crop_safe(pygame.surfarray.pixels_alpha(surf), rect_union, bbs, pad=5)
-        surf_arr = surf_arr.swapaxes(0,1)
-        #self.visualize_bb(surf_arr,bbs)
-        return surf_arr, words, bbs
-
-    def render_curved(self, font, word_text):
-        """
-        use curved baseline for rendering word
-        """
-        wl = len(word_text)
-        isword = len(word_text.split())==1
-
-        # do curved iff, the length of the word <= 10
-        if not isword or wl > 10 or np.random.rand() > self.p_curved:
-            return self.render_multiline(font, word_text)
-
-        # create the surface:
-        lspace = font.get_sized_height() + 1
-        lbound = font.get_rect(word_text)
-        fsize = (round(2.0*lbound.width), round(3*lspace))
-        surf = pygame.Surface(fsize, pygame.locals.SRCALPHA, 32)
-
-        # baseline state
-        mid_idx = wl//2
-        BS = self.baselinestate.get_sample()
-        curve = [BS['curve'](i-mid_idx) for i in range(wl)]
-        curve[mid_idx] = -np.sum(curve) / (wl-1)
-        rots  = [-int(math.degrees(math.atan(BS['diff'](i-mid_idx)/(font.size/2)))) for i in range(wl)]
-
-        bbs = []
-        # place middle char
-        rect = font.get_rect(word_text[mid_idx])
-        rect.centerx = surf.get_rect().centerx
-        rect.centery = surf.get_rect().centery + rect.height
-        rect.centery +=  curve[mid_idx]
-        ch_bounds = font.render_to(surf, rect, word_text[mid_idx], rotation=rots[mid_idx])
-        ch_bounds.x = rect.x + ch_bounds.x
-        ch_bounds.y = rect.y - ch_bounds.y
-        mid_ch_bb = np.array(ch_bounds)
-
-        # render chars to the left and right:
-        last_rect = rect
-        ch_idx = []
-        for i in range(wl):
-            #skip the middle character
-            if i==mid_idx: 
-                bbs.append(mid_ch_bb)
-                ch_idx.append(i)
+            nline, nchar = self._get_nline_nchar(mask.shape[:2], f_h, f_h * f_asp)
+            if nline < 1 or nchar < self.cfg.min_nchar:
                 continue
 
-            if i < mid_idx: #left-chars
-                i = mid_idx-1-i
-            elif i==mid_idx+1: #right-chars begin
-                last_rect = rect
+            text_type = sample_weighted(self.p_text)
+            text = self.text_source.sample(nline, nchar, text_type)
+            if not text or any(len(line) == 0 for line in text):
+                continue
 
-            ch_idx.append(i)
-            ch = word_text[i]
+            txt_arr, txt, bb_xywh, angles = self.render_curved(font, text)
+            char_bb = self._bb_xywh2coords(bb_xywh, angles)
 
-            newrect = font.get_rect(ch)
-            newrect.y = last_rect.y
-            if i > mid_idx:
-                newrect.topleft = (last_rect.topright[0]+2, newrect.topleft[1])
-            else:
-                newrect.topright = (last_rect.topleft[0]-2, newrect.topleft[1])
-            newrect.centery = max(newrect.height, min(fsize[1] - newrect.height, newrect.centery + curve[i]))
-            try:
-                bbrect = font.render_to(surf, newrect, ch, rotation=rots[i])
-            except ValueError:
-                bbrect = font.render_to(surf, newrect, ch)
-            bbrect.x = newrect.x + bbrect.x
-            bbrect.y = newrect.y - bbrect.y
-            bbs.append(np.array(bbrect))
-            last_rect = newrect
-        
-        # correct the bounding-box order:
-        bbs_sequence_order = [None for i in ch_idx]
-        for idx,i in enumerate(ch_idx):
-            bbs_sequence_order[i] = bbs[idx]
-        bbs = bbs_sequence_order
+            if np.any(np.array(txt_arr.shape[:2]) > np.array(mask.shape[:2])):
+                continue
 
-        # get the union of characters for cropping:
-        r0 = pygame.Rect(bbs[0])
-        rect_union = r0.unionall(bbs)
+            text_mask, locs, char_bb, _ = self._place_text([txt_arr], mask, [char_bb])
+            if locs:
+                return text_mask, locs[0], char_bb[0], text
 
-        # crop the surface to fit the text:
-        bbs = np.array(bbs)
-        surf_arr, bbs = crop_safe(pygame.surfarray.pixels_alpha(surf), rect_union, bbs, pad=5)
-        surf_arr = surf_arr.swapaxes(0,1)
-        return surf_arr, word_text, bbs
+        return None
 
+    # ------------------------------------------------------------------
+    # Rendering — multiline (flat baseline)
+    # ------------------------------------------------------------------
 
-    def get_nline_nchar(self,mask_size,font_height,font_width):
+    def render_multiline(
+        self,
+        font: freetype.Font,
+        text: str,
+    ) -> Tuple[np.ndarray, str, np.ndarray, np.ndarray]:
         """
-        Returns the maximum number of lines and characters which can fit
-        in the MASK_SIZED image.
-        """
-        H,W = mask_size
-        nline = int(np.ceil(H/(2*font_height)))
-        nchar = int(np.floor(W/font_width))
-        return nline,nchar
+        Render *text* with ``\\n`` line breaks onto a flat baseline.
 
-    def place_text(self, text_arrs, back_arr, bbs):
+        Returns
+        -------
+        ``(surf_arr, words, bbs, angles)``
+
+        * ``surf_arr`` : H×W uint8 alpha mask
+        * ``words``    : whitespace-normalised text
+        * ``bbs``      : n×4 array of ``(x, y, w, h)`` per non-space character
+        * ``angles``   : n-length zero array (flat text has no per-char rotation)
+        """
+        lines = text.split("\n")
+        line_spacing = font.get_sized_height() + 4
+        longest = lines[int(np.argmax([len(l) for l in lines]))]
+        line_bounds = font.get_rect(longest or "A")
+        est_w = max(1, line_bounds.width)
+        est_h = max(1, round(1.35 * line_spacing * max(1, len(lines))))
+        grow = 1.5
+        margin = 8
+        # Start drawing inset from the top-left corner. If the pen started at
+        # (0, 0), the text's left/top edge would sit inside the margin however
+        # large the surface grew, and the fit check below could never pass.
+        pad = margin + line_spacing // 2
+
+        while True:
+            fsize = (round(2.0 * est_w) + 2 * pad, est_h + 2 * pad)
+            surf = pygame.Surface(fsize, pygame.locals.SRCALPHA, 32)
+            bbs: List[np.ndarray] = []
+            space_w = font.get_rect("O").width
+            x = y = pad
+
+            for line in lines:
+                x = pad
+                y += line_spacing
+                for ch in line:
+                    if ch.isspace():
+                        x += space_w
+                    else:
+                        # pygame 2 returns the glyph's ink rect in absolute
+                        # surface coordinates, so use it as-is. (pygame 1.x
+                        # returned offsets relative to the pen position.)
+                        cb = font.render_to(surf, (x, y), ch)
+                        x += cb.width
+                        bbs.append(np.array(cb))
+
+            if not bbs:
+                return (
+                    np.zeros((1, 1), dtype="uint8"),
+                    "",
+                    np.zeros((0, 4), dtype="float32"),
+                    np.zeros(0, dtype="float32"),
+                )
+
+            r0 = pygame.Rect(bbs[0])
+            rect_union = r0.unionall(bbs)
+            fits = (
+                rect_union.left > margin
+                and rect_union.top > margin
+                and rect_union.right < fsize[0] - margin
+                and rect_union.bottom < fsize[1] - margin
+            )
+            if fits:
+                break
+            est_w = max(est_w + 32, int(est_w * grow))
+            est_h = max(est_h, int(est_h * 1.05))
+
+        words = " ".join(text.split())
+        bbs_arr = np.array(bbs)
+        surf_arr, bbs_arr = crop_safe(
+            pygame.surfarray.pixels_alpha(surf), rect_union, bbs_arr, pad=10
+        )
+        surf_arr = surf_arr.swapaxes(0, 1)
+        angles = np.zeros(len(bbs_arr), dtype="float32")
+        return surf_arr, words, bbs_arr, angles
+
+    # ------------------------------------------------------------------
+    # Rendering — curved baseline
+    # ------------------------------------------------------------------
+
+    def render_curved(
+        self,
+        font: freetype.Font,
+        word_text: str,
+    ) -> Tuple[np.ndarray, str, np.ndarray, np.ndarray]:
+        """
+        Render *word_text* with a curved baseline for short single words.
+
+        Falls back to :meth:`render_multiline` for multi-word or long strings.
+
+        Returns
+        -------
+        ``(surf_arr, text, bbs, angles)``
+
+        * ``surf_arr`` : H×W uint8 alpha mask
+        * ``text``     : the (unchanged) input text
+        * ``bbs``      : n×4 ``(x, y, w, h)`` per character (axis-aligned bbox)
+        * ``angles``   : n-length float array of per-character tilt in degrees
+                         (non-zero only for genuinely curved renders)
+        """
+        wl = len(word_text)
+        is_single_word = len(word_text.split()) == 1
+
+        if not is_single_word or wl > 10 or np.random.rand() > self.cfg.p_curved:
+            return self.render_multiline(font, word_text)
+
+        lspace = font.get_sized_height() + 1
+        lbound = font.get_rect(word_text or "A")
+        est_w = max(1, lbound.width)
+        est_h = max(1, round(3 * lspace))
+        grow = 1.5
+
+        while True:
+            fsize = (round(2.5 * est_w), est_h)
+            surf = pygame.Surface(fsize, pygame.locals.SRCALPHA, 32)
+
+            mid_idx = wl // 2
+            bs = self._baseline_state.get_sample()
+            curve = [bs["curve"](i - mid_idx) for i in range(wl)]
+            # Force the baseline mean to zero so the word stays centred
+            curve[mid_idx] = -sum(curve) / max(wl - 1, 1)
+            rots = [
+                -int(
+                    math.degrees(
+                        math.atan(bs["diff"](i - mid_idx) / max(font.size / 2, 1e-6))
+                    )
+                )
+                for i in range(wl)
+            ]
+
+            bbs: List[Optional[np.ndarray]] = [None] * wl
+            rot_angles: List[float] = [0.0] * wl
+
+            # ---- Middle character (anchor) --------------------------------
+            mid_rect = font.get_rect(word_text[mid_idx])
+            cx = surf.get_rect().centerx
+            cy = surf.get_rect().centery + mid_rect.height
+            mid_rect.centerx = cx
+            mid_rect.centery = cy + int(curve[mid_idx])
+            # render_to returns the ink rect in absolute surface coordinates
+            # (see render_multiline), so it is stored without adjustment.
+            cb = font.render_to(surf, mid_rect, word_text[mid_idx], rotation=rots[mid_idx])
+            bbs[mid_idx] = np.array(cb)
+            rot_angles[mid_idx] = float(rots[mid_idx])
+
+            # ---- Right side (mid+1 … wl-1) --------------------------------
+            last_rect = mid_rect
+            for i in range(mid_idx + 1, wl):
+                ch = word_text[i]
+                newrect = font.get_rect(ch)
+                newrect.topleft = (last_rect.topright[0] + 2, last_rect.topleft[1])
+                newrect.centery = max(
+                    newrect.height,
+                    min(fsize[1] - newrect.height, newrect.centery + int(curve[i])),
+                )
+                try:
+                    cb = font.render_to(surf, newrect, ch, rotation=rots[i])
+                except ValueError:
+                    cb = font.render_to(surf, newrect, ch)
+                bbs[i] = np.array(cb)
+                rot_angles[i] = float(rots[i])
+                last_rect = newrect
+
+            # ---- Left side (mid-1 … 0) ------------------------------------
+            last_rect = mid_rect
+            for i in range(mid_idx - 1, -1, -1):
+                ch = word_text[i]
+                newrect = font.get_rect(ch)
+                newrect.topright = (last_rect.topleft[0] - 2, last_rect.topleft[1])
+                newrect.centery = max(
+                    newrect.height,
+                    min(fsize[1] - newrect.height, newrect.centery + int(curve[i])),
+                )
+                try:
+                    cb = font.render_to(surf, newrect, ch, rotation=rots[i])
+                except ValueError:
+                    cb = font.render_to(surf, newrect, ch)
+                bbs[i] = np.array(cb)
+                rot_angles[i] = float(rots[i])
+                last_rect = newrect
+
+            # ---- Check all characters were placed -------------------------
+            if any(b is None for b in bbs):
+                est_w = max(est_w + 32, int(est_w * grow))
+                est_h = max(est_h, int(est_h * 1.05))
+                continue
+
+            r0 = pygame.Rect(bbs[0])
+            rect_union = r0.unionall(bbs)
+            margin = 10
+            fits = (
+                rect_union.left > margin
+                and rect_union.top > margin
+                and rect_union.right < fsize[0] - margin
+                and rect_union.bottom < fsize[1] - margin
+            )
+            if fits:
+                bbs_arr = np.array(bbs)
+                surf_arr, bbs_arr = crop_safe(
+                    pygame.surfarray.pixels_alpha(surf),
+                    rect_union,
+                    bbs_arr,
+                    pad=15,
+                )
+                surf_arr = surf_arr.swapaxes(0, 1)
+                angles_arr = np.array(rot_angles, dtype="float32")
+                return surf_arr, word_text, bbs_arr, angles_arr
+
+            est_w = max(est_w + 32, int(est_w * grow))
+            est_h = max(est_h, int(est_h * 1.05))
+
+    # ------------------------------------------------------------------
+    # Internal helpers
+    # ------------------------------------------------------------------
+
+    def _bb_xywh2coords(
+        self,
+        bbs: np.ndarray,
+        angles: Optional[np.ndarray] = None,
+    ) -> CharBBArray:
+        """
+        Convert an n×4 ``(x, y, w, h)`` bounding-box array to 2×4×n quads.
+
+        When *angles* is provided (curved text), each quad's corners are
+        rotated around the box centre by the corresponding angle, producing
+        tight polygons that match the visual tilt of the glyph.
+
+        Parameters
+        ----------
+        bbs    : n×4 array with columns ``[x, y, w, h]``.
+        angles : n-length float array of rotation angles in degrees, or *None*
+                 for axis-aligned (flat) text.
+
+        Returns
+        -------
+        2×4×n float32 array.
+        """
+        n = len(bbs)
+        coords = np.zeros((2, 4, n), dtype="float32")
+        for i in range(n):
+            x, y, w, h = float(bbs[i, 0]), float(bbs[i, 1]), float(bbs[i, 2]), float(bbs[i, 3])
+            angle = float(angles[i]) if angles is not None else 0.0
+            coords[:, :, i] = _build_char_quad(x, y, w, h, angle)
+        return coords
+
+    def _place_text(
+        self,
+        text_arrs: List[np.ndarray],
+        back_arr: np.ndarray,
+        bbs: List[CharBBArray],
+    ) -> Tuple[np.ndarray, List, List[CharBBArray], np.ndarray]:
+        """
+        Find a collision-free position for each text array within *back_arr*.
+
+        Uses FFT-based convolution to find valid placements quickly.
+        Returns the painted canvas, placement locations, updated bounding
+        boxes, and the placement order.
+        """
         areas = [-np.prod(ta.shape) for ta in text_arrs]
         order = np.argsort(areas)
 
-        locs = [None for i in range(len(text_arrs))]
+        locs: List = [None] * len(text_arrs)
         out_arr = np.zeros_like(back_arr)
-        for i in order:            
-            ba = np.clip(back_arr.copy().astype(np.float), 0, 255)
-            ta = np.clip(text_arrs[i].copy().astype(np.float), 0, 255)
+
+        for i in order:
+            ba = np.clip(back_arr.copy().astype(float), 0, 255)
+            ta = np.clip(text_arrs[i].copy().astype(float), 0, 255)
             ba[ba > 127] = 1e8
-            intersect = ssig.fftconvolve(ba,ta[::-1,::-1],mode='valid')
+            intersect = ssig.fftconvolve(ba, ta[::-1, ::-1], mode="valid")
             safemask = intersect < 1e8
 
-            if not np.any(safemask): # no collision-free position:
-                #warn("COLLISION!!!")
-                return back_arr,locs[:i],bbs[:i],order[:i]
+            if not np.any(safemask):
+                return back_arr, locs[:i], bbs[:i], order[:i]
 
-            minloc = np.transpose(np.nonzero(safemask))
-            loc = minloc[np.random.choice(minloc.shape[0]),:]
+            valid_positions = np.transpose(np.nonzero(safemask))
+            loc = valid_positions[np.random.choice(len(valid_positions)), :]
             locs[i] = loc
+            bbs[i] = move_bb(bbs[i], loc[::-1])
 
-            # update the bounding-boxes:
-            bbs[i] = move_bb(bbs[i],loc[::-1])
-
-            # blit the text onto the canvas
-            w,h = text_arrs[i].shape
-            out_arr[loc[0]:loc[0]+w,loc[1]:loc[1]+h] += text_arrs[i]
+            r, c = loc
+            h_t, w_t = text_arrs[i].shape
+            out_arr[r : r + h_t, c : c + w_t] += text_arrs[i]
 
         return out_arr, locs, bbs, order
 
-    def robust_HW(self,mask):
-        m = mask.copy()
-        m = (~mask).astype('float')/255
-        rH = np.median(np.sum(m,axis=0))
-        rW = np.median(np.sum(m,axis=1))
-        return rH,rW
+    def _robust_hw(self, mask: np.ndarray) -> Tuple[float, float]:
+        """Return (median_height, median_width) of the free region in *mask*."""
+        free = (~mask.astype(bool)).astype("float")
+        rH = float(np.median(np.sum(free, axis=0)))
+        rW = float(np.median(np.sum(free, axis=1)))
+        return rH, rW
 
-    def sample_font_height_px(self,h_min,h_max):
-        if np.random.rand() < self.p_flat:
+    def _sample_font_height_px(self, h_min: float, h_max: float) -> float:
+        """Sample a font height in pixels from [h_min, h_max]."""
+        if np.random.rand() < self.cfg.p_flat:
             rnd = np.random.rand()
         else:
-            rnd = np.random.beta(2.0,2.0)
+            rnd = np.random.beta(2.0, 2.0)
+        return float(np.floor(h_min + (h_max - h_min) * rnd))
 
-        h_range = h_max - h_min
-        f_h = np.floor(h_min + h_range*rnd)
-        return f_h
+    def _get_nline_nchar(
+        self, mask_size: Tuple[int, int], font_height: float, font_width: float
+    ) -> Tuple[int, int]:
+        """Return maximum (n_lines, n_chars_per_line) that fit in *mask_size*."""
+        H, W = mask_size
+        nline = int(np.ceil(H / (2 * max(font_height, 1))))
+        nchar = int(np.floor(W / max(font_width, 1)))
+        return nline, nchar
 
-    def bb_xywh2coords(self,bbs):
-        """
-        Takes an nx4 bounding-box matrix specified in x,y,w,h
-        format and outputs a 2x4xn bb-matrix, (4 vertices per bb).
-        """
-        n,_ = bbs.shape
-        coords = np.zeros((2,4,n))
-        for i in range(n):
-            coords[:,:,i] = bbs[i,:2][:,None]
-            coords[0,1,i] += bbs[i,2]
-            coords[:,2,i] += bbs[i,2:4]
-            coords[1,3,i] += bbs[i,3]
-        return coords
+    def visualize_bb(self, text_arr: np.ndarray, bbs: np.ndarray) -> None:
+        """Debug helper: draw bounding boxes on *text_arr* and display."""
+        import matplotlib.pyplot as plt
 
-
-    def render_sample(self,font,mask):
-        """
-        Places text in the "collision-free" region as indicated
-        in the mask -- 255 for unsafe, 0 for safe.
-        The text is rendered using FONT, the text content is TEXT.
-        """
-        #H,W = mask.shape
-        H,W = self.robust_HW(mask)
-        f_asp = self.font_state.get_aspect_ratio(font)
-
-        # find the maximum height in pixels:
-        max_font_h = min(0.9*H, (1/f_asp)*W/(self.min_nchar+1))
-        max_font_h = min(max_font_h, self.max_font_h)
-        if max_font_h < self.min_font_h: # not possible to place any text here
-            return #None
-
-        # let's just place one text-instance for now
-        ## TODO : change this to allow multiple text instances?
-        i = 0
-        while i < self.max_shrink_trials and max_font_h > self.min_font_h:
-            # if i > 0:
-            #     print colorize(Color.BLUE, "shrinkage trial : %d"%i, True)
-
-            # sample a random font-height:
-            f_h_px = self.sample_font_height_px(self.min_font_h, max_font_h)
-            #print "font-height : %.2f (min: %.2f, max: %.2f)"%(f_h_px, self.min_font_h,max_font_h)
-            # convert from pixel-height to font-point-size:
-            f_h = self.font_state.get_font_size(font, f_h_px)
-
-            # update for the loop
-            max_font_h = f_h_px 
-            i += 1
-
-            font.size = f_h # set the font-size
-
-            # compute the max-number of lines/chars-per-line:
-            nline,nchar = self.get_nline_nchar(mask.shape[:2],f_h,f_h*f_asp)
-            #print "  > nline = %d, nchar = %d"%(nline, nchar)
-
-            assert nline >= 1 and nchar >= self.min_nchar
-
-            # sample text:
-            text_type = sample_weighted(self.p_text)
-            text = self.text_source.sample(nline,nchar,text_type)
-            if len(text)==0 or np.any([len(line)==0 for line in text]):
-                continue
-            #print colorize(Color.GREEN, text)
-
-            # render the text:
-            txt_arr,txt,bb = self.render_curved(font, text)
-            bb = self.bb_xywh2coords(bb)
-
-            # make sure that the text-array is not bigger than mask array:
-            if np.any(np.r_[txt_arr.shape[:2]] > np.r_[mask.shape[:2]]):
-                #warn("text-array is bigger than mask")
-                continue
-
-            # position the text within the mask:
-            text_mask,loc,bb, _ = self.place_text([txt_arr], mask, [bb])
-            if len(loc) > 0:#successful in placing the text collision-free:
-                return text_mask,loc[0],bb[0],text
-        return #None
-
-
-    def visualize_bb(self, text_arr, bbs):
         ta = text_arr.copy()
         for r in bbs:
-            cv.rectangle(ta, (r[0],r[1]), (r[0]+r[2],r[1]+r[3]), color=128, thickness=1)
-        plt.imshow(ta,cmap='gray')
+            cv2.rectangle(ta, (r[0], r[1]), (r[0] + r[2], r[1] + r[3]), color=128, thickness=1)
+        plt.imshow(ta, cmap="gray")
         plt.show()
 
 
-class FontState(object):
+# ---------------------------------------------------------------------------
+# Font state
+# ---------------------------------------------------------------------------
+
+class FontState:
     """
-    Defines the random state of the font rendering  
+    Models the random appearance state of a rendered font.
+
+    Loads character-frequency and pixel-to-point-size models from *data_dir*,
+    and provides methods to sample a random font configuration and convert
+    between pixel heights and freetype point sizes.
     """
-    size = [50, 10]  # normal dist mean, std
-    underline = 0.05
+
+    # Statistical font parameters
+    size = [50, 10]                     # normal: (mean_px, std_px)
+    underline = 0.05                    # probability
     strong = 0.5
     oblique = 0.2
     wide = 0.5
-    strength = [0.05, 0.1]  # uniform dist in this interval
-    underline_adjustment = [1.0, 2.0]  # normal dist mean, std
-    kerning = [2, 5, 0, 20]  # beta distribution alpha, beta, offset, range (mean is a/(a+b))
+    strength = [0.05, 0.1]             # uniform in [lo, hi]
+    underline_adjustment = [1.0, 2.0]  # normal: (mean, std)
+    kerning = [2, 5, 0, 20]            # beta: (alpha, beta, offset, range)
     border = 0.25
-    random_caps = -1 ## don't recapitalize : retain the capitalization of the lexicon
-    capsmode = [str.lower, str.upper, str.capitalize]  # lower case, upper case, proper noun
+    random_caps = -1                    # < 0 → keep original capitalisation
+    capsmode = [str.lower, str.upper, str.capitalize]
     curved = 0.2
     random_kerning = 0.2
     random_kerning_amount = 0.1
 
-    def __init__(self, data_dir='data'):
+    def __init__(self, data_dir: str = "data") -> None:
+        char_freq_path = osp.join(data_dir, "models", "char_freq.cp")
+        font_model_path = osp.join(data_dir, "models", "font_px2pt.cp")
 
-        char_freq_path = osp.join(data_dir, 'models/char_freq.cp')        
-        font_model_path = osp.join(data_dir, 'models/font_px2pt.cp')
+        # Models were pickled under Python 2; latin1 decodes their byte strings.
+        with open(char_freq_path, "rb") as f:
+            self.char_freq: Dict = pickle.load(f, encoding="latin1")
 
-        # get character-frequencies in the English language:
-        with open(char_freq_path,'rb') as f:
-            #self.char_freq = cp.load(f)
-            u = pickle._Unpickler(f)
-            u.encoding = 'latin1'
-            p = u.load()
-            self.char_freq = p
+        with open(font_model_path, "rb") as f:
+            self.font_model: Dict = pickle.load(f, encoding="latin1")
 
-        # get the model to convert from pixel to font pt size:
-        with open(font_model_path,'rb') as f:
-            #self.font_model = cp.load(f)
-            u = pickle._Unpickler(f)
-            u.encoding = 'latin1'
-            p = u.load()
-            self.font_model = p
-            
-        # get the names of fonts to use:
-        self.FONT_LIST = osp.join(data_dir, 'fonts/fontlist.txt')
-        self.fonts = [os.path.join(data_dir,'fonts',f.strip()) for f in open(self.FONT_LIST)]
+        font_list_path = osp.join(data_dir, "fonts", "fontlist.txt")
+        self.fonts: List[str] = [
+            osp.join(data_dir, "fonts", line.strip())
+            for line in open(font_list_path)
+            if line.strip()
+        ]
 
-
-    def get_aspect_ratio(self, font, size=None):
+    def get_aspect_ratio(self, font: freetype.Font, size: Optional[int] = None) -> float:
         """
-        Returns the median aspect ratio of each character of the font.
-        """
-        if size is None:
-            size = 12 # doesn't matter as we take the RATIO
-        chars = ''.join(self.char_freq.keys())
-        w = np.array(self.char_freq.values())
+        Return the median width/height aspect ratio for *font* at *size* pt.
 
-        # get the [height,width] of each character:
-        try:
-            sizes = font.get_metrics(chars,size)
-            good_idx = [i for i in range(len(sizes)) if sizes[i] is not None]
-            sizes,w = [sizes[i] for i in good_idx], w[good_idx]
-            sizes = np.array(sizes).astype('float')[:,[3,4]]        
-            r = np.abs(sizes[:,1]/sizes[:,0]) # width/height
-            good = np.isfinite(r)
-            r = r[good]
-            w = w[good]
-            w /= np.sum(w)
-            r_avg = np.sum(w*r)
-            return r_avg
-        except:
+        The result is cached per ``(font_name, size)`` pair since font metrics
+        are constant and computing them on every image is wasteful.
+        """
+        return self._cached_aspect_ratio(font.name, size or 12)
+
+    @lru_cache(maxsize=256)
+    def _cached_aspect_ratio(self, font_name: str, size: int) -> float:
+        """Cached implementation of get_aspect_ratio keyed on (name, size)."""
+        # We need the actual font object — look it up by name from the font list
+        # Fall back to 1.0 if the font cannot be found or metrics fail
+        font_path = next(
+            (p for p in self.fonts if font_name in osp.basename(p)), None
+        )
+        if font_path is None:
             return 1.0
 
-    def get_font_size(self, font, font_size_px):
+        try:
+            font = freetype.Font(font_path, size=size)
+            chars = "".join(self.char_freq.keys())
+            weights = np.array(list(self.char_freq.values()), dtype="float64")
+            metrics = font.get_metrics(chars, size)
+            valid = [(m, w) for m, w in zip(metrics, weights) if m is not None]
+            if not valid:
+                return 1.0
+            sizes_arr = np.array([m for m, _ in valid], dtype="float64")[:, [3, 4]]
+            w_arr = np.array([w for _, w in valid], dtype="float64")
+            ratios = np.abs(sizes_arr[:, 1] / np.maximum(sizes_arr[:, 0], 1e-6))
+            good = np.isfinite(ratios)
+            ratios, w_arr = ratios[good], w_arr[good]
+            if len(ratios) == 0:
+                return 1.0
+            w_arr /= w_arr.sum()
+            return float(np.sum(w_arr * ratios))
+        except Exception:
+            return 1.0
+
+    def get_font_size(self, font: freetype.Font, font_size_px: float) -> float:
         """
-        Returns the font-size which corresponds to FONT_SIZE_PX pixels font height.
+        Convert *font_size_px* pixels to the corresponding freetype point size.
+
+        Uses a per-font linear model trained offline.
         """
         m = self.font_model[font.name]
-        return m[0]*font_size_px + m[1] #linear model
+        return float(m[0] * font_size_px + m[1])
 
-
-    def sample(self):
-        """
-        Samples from the font state distribution
-        """
+    def sample(self) -> Dict:
+        """Sample a random font configuration dictionary."""
         return {
-            'font': self.fonts[int(np.random.randint(0, len(self.fonts)))],
-            'size': self.size[1]*np.random.randn() + self.size[0],
-            'underline': np.random.rand() < self.underline,
-            'underline_adjustment': max(2.0, min(-2.0, self.underline_adjustment[1]*np.random.randn() + self.underline_adjustment[0])),
-            'strong': np.random.rand() < self.strong,
-            'oblique': np.random.rand() < self.oblique,
-            'strength': (self.strength[1] - self.strength[0])*np.random.rand() + self.strength[0],
-            'char_spacing': int(self.kerning[3]*(np.random.beta(self.kerning[0], self.kerning[1])) + self.kerning[2]),
-            'border': np.random.rand() < self.border,
-            'random_caps': np.random.rand() < self.random_caps,
-            'capsmode': random.choice(self.capsmode),
-            'curved': np.random.rand() < self.curved,
-            'random_kerning': np.random.rand() < self.random_kerning,
-            'random_kerning_amount': self.random_kerning_amount,
+            "font": self.fonts[int(np.random.randint(0, len(self.fonts)))],
+            "size": self.size[1] * np.random.randn() + self.size[0],
+            "underline": np.random.rand() < self.underline,
+            "underline_adjustment": float(
+                np.clip(
+                    self.underline_adjustment[1] * np.random.randn()
+                    + self.underline_adjustment[0],
+                    -2.0,
+                    2.0,
+                )
+            ),
+            "strong": np.random.rand() < self.strong,
+            "oblique": np.random.rand() < self.oblique,
+            "strength": (self.strength[1] - self.strength[0]) * np.random.rand()
+            + self.strength[0],
+            "char_spacing": int(
+                self.kerning[3] * np.random.beta(self.kerning[0], self.kerning[1])
+                + self.kerning[2]
+            ),
+            "border": np.random.rand() < self.border,
+            "random_caps": np.random.rand() < self.random_caps,
+            "capsmode": random.choice(self.capsmode),
+            "curved": np.random.rand() < self.curved,
+            "random_kerning": np.random.rand() < self.random_kerning,
+            "random_kerning_amount": self.random_kerning_amount,
         }
 
-    def init_font(self,fs):
+    def init_font(self, fs: Dict) -> freetype.Font:
         """
-        Initializes a pygame font.
-        FS : font-state sample
+        Initialise a :class:`pygame.freetype.Font` from a sampled state dict.
+
+        Parameters
+        ----------
+        fs : Font-state dictionary from :meth:`sample`.
+
+        Returns
+        -------
+        Configured ``freetype.Font`` object.
         """
-        font = freetype.Font(fs['font'], size=fs['size'])
-        font.underline = fs['underline']
-        font.underline_adjustment = fs['underline_adjustment']
-        font.strong = fs['strong']
-        font.oblique = fs['oblique']
-        font.strength = fs['strength']
-        char_spacing = fs['char_spacing']
+        font = freetype.Font(fs["font"], size=fs["size"])
+        font.underline = fs["underline"]
+        font.underline_adjustment = fs["underline_adjustment"]
+        font.strong = fs["strong"]
+        font.oblique = fs["oblique"]
+        font.strength = fs["strength"]
         font.antialiased = True
         font.origin = True
         return font
 
 
-class TextSource(object):
+# ---------------------------------------------------------------------------
+# Text source
+# ---------------------------------------------------------------------------
+
+class TextSource:
     """
-    Provides text for words, paragraphs, sentences.
+    Provides text strings (words, lines, paragraphs) sampled from a corpus.
+
+    Parameters
+    ----------
+    min_nchar : minimum number of characters a valid text line must have.
+    fn        : path to the plain-text corpus file.
     """
-    def __init__(self, min_nchar, fn):
-        """
-        TXT_FN : path to file containing text data.
-        """
+
+    def __init__(self, min_nchar: int, fn: str) -> None:
         self.min_nchar = min_nchar
-        self.fdict = {'WORD':self.sample_word,
-                      'LINE':self.sample_line,
-                      'PARA':self.sample_para}
+        self._samplers = {
+            "WORD": self._sample_word,
+            "LINE": self._sample_line,
+            "PARA": self._sample_para,
+        }
 
-        with open(fn,'r') as f:
-            self.txt = [l.strip() for l in f.readlines()]
+        with open(fn, "r", encoding="utf-8", errors="replace") as f:
+            self.txt = [line.strip() for line in f if line.strip()]
 
-        # distribution over line/words for LINE/PARA:
+        # Sampling distributions
         self.p_line_nline = np.array([0.85, 0.10, 0.05])
-        self.p_line_nword = [4,3,12]  # normal: (mu, std)
-        self.p_para_nline = [1.0,1.0]#[1.7,3.0] # beta: (a, b), max_nline
-        self.p_para_nword = [1.7,3.0,10] # beta: (a,b), max_nword
+        self.p_line_nword = [4, 3, 12]        # normal (mu, std, max)
+        self.p_para_nline = [1.0, 1.0]        # beta (a, b)
+        self.p_para_nword = [1.7, 3.0, 10]    # beta (a, b, max)
+        self.center_para = 0.5                 # probability of centre alignment
 
-        # probability to center-align a paragraph:
-        self.center_para = 0.5
+    # ------------------------------------------------------------------
+    # Public
+    # ------------------------------------------------------------------
 
-
-    def check_symb_frac(self, txt, f=0.35):
+    def sample(self, nline_max: int, nchar_max: int, kind: str = "WORD") -> str:
         """
-        T/F return : T iff fraction of symbol/special-charcters in
-                     txt is less than or equal to f (default=0.25).
+        Sample text of type *kind* fitting within *nline_max* lines and
+        *nchar_max* characters per line.
         """
-        return np.sum([not ch.isalnum() for ch in txt])/(len(txt)+0.0) <= f
+        return self._samplers[kind](nline_max, nchar_max)
 
-    def is_good(self, txt, f=0.35):
+    # ------------------------------------------------------------------
+    # Validity checks
+    # ------------------------------------------------------------------
+
+    def check_symb_frac(self, txt: str, f: float = 0.35) -> bool:
+        """Return True iff the symbol fraction in *txt* is ≤ *f*."""
+        return sum(not ch.isalnum() for ch in txt) / (len(txt) + 1e-6) <= f
+
+    def is_good(self, txt_lines: List[str], f: float = 0.35) -> List[bool]:
         """
-        T/F return : T iff the lines in txt (a list of txt lines)
-                     are "valid".
-                     A given line l is valid iff:
-                         1. It is not empty.
-                         2. symbol_fraction > f
-                         3. Has at-least self.min_nchar characters
-                         4. Not all characters are i,x,0,O,-
+        Validate a list of text lines.
+
+        A line is valid iff it is non-empty, long enough, has a low symbol
+        fraction, and is not composed entirely of visually similar characters.
         """
-        def is_txt(l):
-            char_ex = ['i','I','o','O','0','-']
-            chs = [ch in char_ex for ch in l]
-            return not np.all(chs)
+        _boring = {"i", "I", "o", "O", "0", "-"}
 
-        return [ (len(l)> self.min_nchar
-                 and self.check_symb_frac(l,f)
-                 and is_txt(l)) for l in txt ]
+        def _valid(line: str) -> bool:
+            if len(line) <= self.min_nchar:
+                return False
+            if not self.check_symb_frac(line, f):
+                return False
+            return not all(ch in _boring for ch in line)
 
-    def center_align(self, lines):
-        """
-        PADS lines with space to center align them
-        lines : list of text-lines.
-        """
-        ls = [len(l) for l in lines]
-        max_l = max(ls)
-        for i in range(len(lines)):
-            l = lines[i].strip()
-            dl = max_l-ls[i]
-            lspace = dl//2
-            rspace = dl-lspace
-            lines[i] = ' '*lspace+l+' '*rspace
-        return lines
+        return [_valid(l) for l in txt_lines]
 
-    def get_lines(self, nline, nword, nchar_max, f=0.35, niter=100):
-        def h_lines(niter=100):
-            lines = ['']
-            iter = 0
-            while not np.all(self.is_good(lines,f)) and iter < niter:
-                iter += 1
-                line_start = np.random.choice(len(self.txt)-nline)
-                lines = [self.txt[line_start+i] for i in range(nline)]
-            return lines
+    # ------------------------------------------------------------------
+    # Samplers
+    # ------------------------------------------------------------------
 
-        lines = ['']
-        iter = 0
-        while not np.all(self.is_good(lines,f)) and iter < niter:
-            iter += 1
-            lines = h_lines(niter=100)
-            # get words per line:
-            nline = len(lines)
+    def _sample_word(self, nline_max: int, nchar_max: int, niter: int = 100) -> str:
+        for _ in range(niter):
+            line = self.txt[np.random.randint(len(self.txt))]
+            words = line.split()
+            if not words:
+                continue
+            word = random.choice(words)
+            if self.is_good([word])[0] and len(word) <= nchar_max:
+                return word
+        return ""
+
+    def _sample_line(self, nline_max: int, nchar_max: int) -> str:
+        nline = nline_max + 1
+        while nline > nline_max:
+            nline = int(np.random.choice([1, 2, 3], p=self.p_line_nline))
+        nword = [
+            max(
+                1,
+                int(
+                    np.ceil(
+                        self.p_line_nword[2]
+                        * sstat.beta.rvs(
+                            a=self.p_line_nword[0], b=self.p_line_nword[1]
+                        )
+                    )
+                ),
+            )
+            for _ in range(nline)
+        ]
+        lines = self._get_lines(nline, nword, nchar_max)
+        return "\n".join(lines) if lines else ""
+
+    def _sample_para(self, nline_max: int, nchar_max: int) -> str:
+        nline = max(
+            1,
+            int(
+                np.ceil(
+                    nline_max * sstat.beta.rvs(a=self.p_para_nline[0], b=self.p_para_nline[1])
+                )
+            ),
+        )
+        nword = [
+            max(
+                1,
+                int(
+                    np.ceil(
+                        self.p_para_nword[2]
+                        * sstat.beta.rvs(a=self.p_para_nword[0], b=self.p_para_nword[1])
+                    )
+                ),
+            )
+            for _ in range(nline)
+        ]
+        lines = self._get_lines(nline, nword, nchar_max)
+        if lines is None:
+            return ""
+        if np.random.rand() < self.center_para:
+            lines = self._center_align(lines)
+        return "\n".join(lines)
+
+    def _get_lines(
+        self,
+        nline: int,
+        nword: List[int],
+        nchar_max: int,
+        f: float = 0.35,
+        niter: int = 100,
+    ) -> Optional[List[str]]:
+        """Sample *nline* lines each with roughly *nword[i]* words."""
+        for _ in range(niter):
+            start = np.random.randint(max(1, len(self.txt) - nline))
+            lines = [self.txt[start + i] for i in range(nline)]
             for i in range(nline):
                 words = lines[i].split()
-                dw = len(words)-nword[i]
-                if dw > 0:
-                    first_word_index = random.choice(range(dw+1))
-                    lines[i] = ' '.join(words[first_word_index:first_word_index+nword[i]])
+                target = nword[i]
+                if len(words) > target:
+                    first = random.randrange(len(words) - target + 1)
+                    lines[i] = " ".join(words[first : first + target])
+                # Trim to nchar_max
+                while len(lines[i]) > nchar_max:
+                    if " " not in lines[i]:
+                        lines[i] = ""
+                        break
+                    lines[i] = lines[i][: lines[i].rfind(" ")].strip()
+            if all(self.is_good(lines, f)):
+                return lines
+        return None
 
-                while len(lines[i]) > nchar_max: #chop-off characters from end:
-                    if not np.any([ch.isspace() for ch in lines[i]]):
-                        lines[i] = ''
-                    else:
-                        lines[i] = lines[i][:len(lines[i])-lines[i][::-1].find(' ')].strip()
-        
-        if not np.all(self.is_good(lines,f)):
-            return #None
-        else:
-            return lines
-
-    def sample(self, nline_max,nchar_max,kind='WORD'):
-        return self.fdict[kind](nline_max,nchar_max)
-        
-    def sample_word(self,nline_max,nchar_max,niter=100):
-        rand_line = self.txt[np.random.choice(len(self.txt))]                
-        words = rand_line.split()
-        rand_word = random.choice(words)
-
-        iter = 0
-        while iter < niter and (not self.is_good([rand_word])[0] or len(rand_word)>nchar_max):
-            rand_line = self.txt[np.random.choice(len(self.txt))]                
-            words = rand_line.split()
-            rand_word = random.choice(words)
-            iter += 1
-
-        if not self.is_good([rand_word])[0] or len(rand_word)>nchar_max:
-            return []
-        else:
-            return rand_word
-
-
-    def sample_line(self,nline_max,nchar_max):
-        nline = nline_max+1
-        while nline > nline_max:
-            nline = np.random.choice([1,2,3], p=self.p_line_nline)
-
-        # get number of words:
-        nword = [self.p_line_nword[2]*sstat.beta.rvs(a=self.p_line_nword[0], b=self.p_line_nword[1])
-                 for _ in range(nline)]
-        nword = [max(1,int(np.ceil(n))) for n in nword]
-
-        lines = self.get_lines(nline, nword, nchar_max, f=0.35)
-        if lines is not None:
-            return '\n'.join(lines)
-        else:
-            return []
-
-    def sample_para(self,nline_max,nchar_max):
-        # get number of lines in the paragraph:
-        nline = nline_max*sstat.beta.rvs(a=self.p_para_nline[0], b=self.p_para_nline[1])
-        nline = max(1, int(np.ceil(nline)))
-
-        # get number of words:
-        nword = [self.p_para_nword[2]*sstat.beta.rvs(a=self.p_para_nword[0], b=self.p_para_nword[1])
-                 for _ in range(nline)]
-        nword = [max(1,int(np.ceil(n))) for n in nword]
-
-        lines = self.get_lines(nline, nword, nchar_max, f=0.35)
-        if lines is not None:
-            # center align the paragraph-text:
-            if np.random.rand() < self.center_para:
-                lines = self.center_align(lines)
-            return '\n'.join(lines)
-        else:
-            return []
+    def _center_align(self, lines: List[str]) -> List[str]:
+        """Pad lines with spaces to centre-align them."""
+        max_len = max(len(l) for l in lines)
+        result = []
+        for line in lines:
+            dl = max_len - len(line)
+            lspace = dl // 2
+            result.append(" " * lspace + line.strip() + " " * (dl - lspace))
+        return result

@@ -1,143 +1,129 @@
-# Author: Ankush Gupta
-# Date: 2015
-
 """
-Entry-point for generating synthetic text images, as described in:
+gen.py — Classic SynthText entry point.
 
-@InProceedings{Gupta16,
-      author       = "Gupta, A. and Vedaldi, A. and Zisserman, A.",
-      title        = "Synthetic Data for Text Localisation in Natural Images",
-      booktitle    = "IEEE Conference on Computer Vision and Pattern Recognition",
-      year         = "2016",
-    }
+Generates ``results/SynthText.h5`` containing composited images and
+character/word bounding-box annotations.
+
+For a more flexible interface (PNG + JSON output, custom fonts, raw-image
+backgrounds), use ``generate.py`` or ``GenV2.py`` instead.
+
+Usage
+-----
+    python gen.py           # generate all background images
+    python gen.py --viz     # same, with per-image visualisation
 """
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import os.path as osp
+import traceback
 
 import numpy as np
-import h5py
-import os, sys, traceback
-import os.path as osp
-from synthgen import *
-from common import *
-import wget, tarfile
+from PIL import Image
+
+from common import configure_logging, get_data, get_logger
+from synthgen import RendererV3
+
+logger = get_logger(__name__)
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+NUM_IMG = -1               # -1 = use all available background images
+INSTANCE_PER_IMAGE = 1    # independent text placements per background
+SECS_PER_IMG = 5          # time budget per image in seconds
+
+DATA_PATH = "data"
+OUT_FILE = "results/SynthText.h5"
 
 
-## Define some configuration variables:
-NUM_IMG = -1 # no. of images to use for generation (-1 to use all available):
-INSTANCE_PER_IMAGE = 1 # no. of times to use the same image
-SECS_PER_IMG = 5 #max time per image in seconds
+# ---------------------------------------------------------------------------
+# HDF5 write helper
+# ---------------------------------------------------------------------------
 
-# path to the data-file, containing image, depth and segmentation:
-DATA_PATH = 'data'
-DB_FNAME = osp.join(DATA_PATH,'dset.h5')
-# url of the data (google-drive public file):
-DATA_URL = 'http://www.robots.ox.ac.uk/~ankush/data.tar.gz'
-OUT_FILE = 'results/SynthText.h5'
+def add_res_to_db(imgname: str, res: list, db: "h5py.File") -> None:  # noqa: F821
+    """Write one image's results (all instances) into the output HDF5 *db*."""
+    import h5py  # noqa: F401  (imported for type)
 
-def get_data():
-  """
-  Download the image,depth and segmentation data:
-  Returns, the h5 database.
-  """
-  if not osp.exists(DB_FNAME):
-    try:
-      colorprint(Color.BLUE,'\tdownloading data (56 M) from: '+DATA_URL,bold=True)
-      print()
-      sys.stdout.flush()
-      out_fname = 'data.tar.gz'
-      wget.download(DATA_URL,out=out_fname)
-      tar = tarfile.open(out_fname)
-      tar.extractall()
-      tar.close()
-      os.remove(out_fname)
-      colorprint(Color.BLUE,'\n\tdata saved at:'+DB_FNAME,bold=True)
-      sys.stdout.flush()
-    except:
-      print (colorize(Color.RED,'Data not found and have problems downloading.',bold=True))
-      sys.stdout.flush()
-      sys.exit(-1)
-  # open the h5 file and return:
-  return h5py.File(DB_FNAME,'r')
+    for i, instance in enumerate(res):
+        key = f"{imgname}_{i}"
+        db["data"].create_dataset(key, data=instance["img"])
+        db["data"][key].attrs["charBB"] = instance["charBB"]
+        db["data"][key].attrs["wordBB"] = instance["wordBB"]
+        # Encode text as ASCII bytes for HDF5 compatibility
+        db["data"][key].attrs["txt"] = [
+            s.encode("ascii", "ignore") for s in instance["txt"]
+        ]
 
 
-def add_res_to_db(imgname,res,db):
-  """
-  Add the synthetically generated text image instance
-  and other metadata to the dataset.
-  """
-  ninstance = len(res)
-  for i in range(ninstance):
-    dname = "%s_%d"%(imgname, i)
-    db['data'].create_dataset(dname,data=res[i]['img'])
-    db['data'][dname].attrs['charBB'] = res[i]['charBB']
-    db['data'][dname].attrs['wordBB'] = res[i]['wordBB']        
-    #db['data'][dname].attrs['txt'] = res[i]['txt']
-    L = res[i]['txt']
-    L = [n.encode("ascii", "ignore") for n in L]
-    db['data'][dname].attrs['txt'] = L
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main(viz: bool = False) -> None:
+    import h5py
+
+    configure_logging()
+    logger.info("Loading background data…")
+    db = get_data(DATA_PATH)
+
+    out_dir = osp.dirname(OUT_FILE)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    out_db = h5py.File(OUT_FILE, "w")
+    out_db.create_group("/data")
+    logger.info("Output → %s", OUT_FILE)
+
+    imnames = sorted(db["image"].keys())
+    n_total = len(imnames)
+    n_use = n_total if NUM_IMG < 0 else min(NUM_IMG, n_total)
+    logger.info("Processing %d / %d background images", n_use, n_total)
+
+    renderer = RendererV3(data_dir=DATA_PATH, max_time=SECS_PER_IMG)
+
+    for i, imname in enumerate(imnames[:n_use]):
+        try:
+            img = Image.fromarray(db["image"][imname][:])
+            depth = db["depth"][imname][:].T[:, :, 1]
+            seg = db["seg"][imname][:].astype("float32")
+            area = db["seg"][imname].attrs["area"]
+            label = db["seg"][imname].attrs["label"]
+
+            sz = depth.shape[:2][::-1]
+            img = np.array(img.resize(sz, Image.Resampling.LANCZOS))
+            seg = np.array(Image.fromarray(seg).resize(sz, Image.NEAREST))
+
+            logger.info("[%d / %d] %s", i + 1, n_use, imname)
+            res = renderer.render_text(
+                img, depth, seg, area, label,
+                ninstance=INSTANCE_PER_IMAGE, viz=viz,
+            )
+
+            if res:
+                add_res_to_db(imname, res, out_db)
+
+            if viz:
+                user_input = input("Continue? [Enter / q]: ")
+                if user_input.strip().lower() == "q":
+                    break
+
+        except Exception:
+            logger.warning("Skipping %s:\n%s", imname, traceback.format_exc())
+
+    db.close()
+    out_db.close()
+    logger.info("Generation complete → %s", OUT_FILE)
 
 
-def main(viz=False):
-  # open databases:
-  print (colorize(Color.BLUE,'getting data..',bold=True))
-  db = get_data()
-  print (colorize(Color.BLUE,'\t-> done',bold=True))
-
-  # open the output h5 file:
-  out_db = h5py.File(OUT_FILE,'w')
-  out_db.create_group('/data')
-  print (colorize(Color.GREEN,'Storing the output in: '+OUT_FILE, bold=True))
-
-  # get the names of the image files in the dataset:
-  imnames = sorted(db['image'].keys())
-  N = len(imnames)
-  global NUM_IMG
-  if NUM_IMG < 0:
-    NUM_IMG = N
-  start_idx,end_idx = 0,min(NUM_IMG, N)
-
-  RV3 = RendererV3(DATA_PATH,max_time=SECS_PER_IMG)
-  for i in range(start_idx,end_idx):
-    imname = imnames[i]
-    try:
-      # get the image:
-      img = Image.fromarray(db['image'][imname][:])
-      # get the pre-computed depth:
-      #  there are 2 estimates of depth (represented as 2 "channels")
-      #  here we are using the second one (in some cases it might be
-      #  useful to use the other one):
-      depth = db['depth'][imname][:].T
-      depth = depth[:,:,1]
-      # get segmentation:
-      seg = db['seg'][imname][:].astype('float32')
-      area = db['seg'][imname].attrs['area']
-      label = db['seg'][imname].attrs['label']
-
-      # re-size uniformly:
-      sz = depth.shape[:2][::-1]
-      img = np.array(img.resize(sz,Image.ANTIALIAS))
-      seg = np.array(Image.fromarray(seg).resize(sz,Image.NEAREST))
-
-      print (colorize(Color.RED,'%d of %d'%(i,end_idx-1), bold=True))
-      res = RV3.render_text(img,depth,seg,area,label,
-                            ninstance=INSTANCE_PER_IMAGE,viz=viz)
-      if len(res) > 0:
-        # non-empty : successful in placing text:
-        add_res_to_db(imname,res,out_db)
-      # visualize the output:
-      if viz:
-        if 'q' in input(colorize(Color.RED,'continue? (enter to continue, q to exit): ',True)):
-          break
-    except:
-      traceback.print_exc()
-      print (colorize(Color.GREEN,'>>>> CONTINUING....', bold=True))
-      continue
-  db.close()
-  out_db.close()
-
-
-if __name__=='__main__':
-  import argparse
-  parser = argparse.ArgumentParser(description='Genereate Synthetic Scene-Text Images')
-  parser.add_argument('--viz',action='store_true',dest='viz',default=False,help='flag for turning on visualizations')
-  args = parser.parse_args()
-  main(args.viz)
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Generate synthetic scene-text images.")
+    parser.add_argument(
+        "--viz", action="store_true", default=False,
+        help="Show visualisation after each image.",
+    )
+    args = parser.parse_args()
+    main(viz=args.viz)
