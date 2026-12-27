@@ -234,6 +234,11 @@ def _generate_from_h5(
         logger.info("Generated %d / %d", saved, num_images)
 
     db.close()
+    if saved < num_images:
+        logger.warning(
+            "Only %d of %d images made: %d of %d attempts found no place for text",
+            saved, num_images, attempts - saved, attempts,
+        )
 
 
 # ---------------------------------------------------------------------------

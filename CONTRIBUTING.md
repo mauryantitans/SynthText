@@ -259,7 +259,8 @@ and pass results directly to `RendererV3.render_text()`.
 
 ## Testing your changes
 
-There is no formal test suite. The recommended validation workflow:
+`python -m pytest tests` checks the plane sampling. For the rest there is no formal test
+suite; the recommended validation workflow:
 
 ```bash
 # 1. Quick smoke test — generate 5 images and check they look sane

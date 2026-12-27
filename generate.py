@@ -405,9 +405,14 @@ class SynthTextGenerator:
                     yield GenerationResult(r["img"], r["txt"], r["charBB"], r["wordBB"])
                     yielded += 1
             except Exception:
-                logger.debug("Skipping %s:\n%s", imname, traceback.format_exc())
+                logger.warning("Skipping %s:\n%s", imname, traceback.format_exc())
 
         db.close()
+        if yielded < num:
+            logger.warning(
+                "Only %d of %d images made: %d of %d attempts found no place for text",
+                yielded, num, attempts - yielded, attempts,
+            )
 
 
 # ---------------------------------------------------------------------------

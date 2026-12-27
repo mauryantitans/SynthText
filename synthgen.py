@@ -203,15 +203,16 @@ class TextRegions:
         """
         Sample grid neighbourhoods from *mask* for RANSAC plane fitting.
 
-        Returns a 5×nsample index array, or *None* if the mask is too small.
+        Returns a 5×n index array (each point and its four diagonal
+        neighbours, as positions in ``xyz[mask]``), or *None* if the mask is
+        too small. Samples with a neighbour outside the mask are left out.
         """
         if 2 * step >= min(mask.shape[:2]):
             return None
 
         y_m, x_m = np.where(mask)
-        mask_idx = np.zeros_like(mask, dtype="int32")
-        for i in range(len(y_m)):
-            mask_idx[y_m[i], x_m[i]] = i
+        mask_idx = np.full(mask.shape, -1, dtype="int32")
+        mask_idx[y_m, x_m] = np.arange(len(y_m))
 
         H, W = mask.shape
         xp = np.zeros_like(mask, dtype=bool)
@@ -233,16 +234,11 @@ class TextRegions:
         idx = np.random.choice(N, nsample, replace=False)
         xs, ys = xs[idx], ys[idx]
         s = step
-        X = np.c_[xs, xs + s, xs + s, xs - s, xs - s].T[:, :, None]
-        Y = np.c_[ys, ys + s, ys - s, ys + s, ys - s].T[:, :, None]
-        sample_idx = np.concatenate([Y, X], axis=1)
-
-        nn_idx = np.zeros((5, nsample), dtype="int32")
-        for i in range(nsample):
-            nn_idx[:, i] = mask_idx[
-                sample_idx[:, 0, i], sample_idx[:, 1, i]
-            ]
-        return nn_idx
+        X = np.stack([xs, xs + s, xs + s, xs - s, xs - s])
+        Y = np.stack([ys, ys + s, ys - s, ys + s, ys - s])
+        nn_idx = mask_idx[Y, X]
+        nn_idx = nn_idx[:, (nn_idx >= 0).all(axis=0)]
+        return nn_idx if nn_idx.shape[1] else None
 
 
 # ---------------------------------------------------------------------------
@@ -472,7 +468,7 @@ class RendererV3:
             if nregions < 1:
                 return []
         except Exception:
-            logger.debug("Pre-placement failure:\n%s", traceback.format_exc())
+            logger.warning("Pre-placement failure:\n%s", traceback.format_exc())
             return []
 
         results = []

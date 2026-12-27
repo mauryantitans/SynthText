@@ -84,6 +84,7 @@ def main(viz: bool = False) -> None:
     logger.info("Processing %d / %d background images", n_use, n_total)
 
     renderer = RendererV3(data_dir=DATA_PATH, max_time=SECS_PER_IMG)
+    n_with_text = 0
 
     for i, imname in enumerate(imnames[:n_use]):
         try:
@@ -105,6 +106,7 @@ def main(viz: bool = False) -> None:
 
             if res:
                 add_res_to_db(imname, res, out_db)
+                n_with_text += 1
 
             if viz:
                 user_input = input("Continue? [Enter / q]: ")
@@ -116,7 +118,7 @@ def main(viz: bool = False) -> None:
 
     db.close()
     out_db.close()
-    logger.info("Generation complete → %s", OUT_FILE)
+    logger.info("Text placed on %d of %d images → %s", n_with_text, n_use, OUT_FILE)
 
 
 if __name__ == "__main__":
