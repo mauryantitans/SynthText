@@ -40,7 +40,7 @@ def ensure_proj_z(plane_coeffs: np.ndarray, min_z_proj: float) -> np.ndarray:
     a, b, c, d = plane_coeffs
     if np.abs(c) < min_z_proj:
         s = ((1 - min_z_proj ** 2) / (a ** 2 + b ** 2)) ** 0.5
-        coeffs = np.array([s * a, s * b, np.sign(c) * min_z_proj, d])
+        coeffs = np.array([s * a, s * b, min_z_proj if c > 0 else -min_z_proj, d])  # np.sign(0) is 0
         assert np.abs(np.linalg.norm(coeffs[:3]) - 1) < 1e-3
         return coeffs
     return plane_coeffs

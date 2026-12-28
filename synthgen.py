@@ -306,6 +306,8 @@ def get_text_placement_mask(
     pts, pts_fp = [], []
     for cnt_ij in contour:
         xyz_c = su.DepthCamera.plane2xyz(center, cnt_ij, plane)
+        if (xyz_c[:, 2] <= 0).any():
+            return None  # the plane's horizon runs through the region: what lies beyond it cannot be on the plane
         R3 = su.rot3d(plane[:3], n_front)
         xyz_r = xyz_c.dot(R3.T)
         pts_fp.append(xyz_r[:, :2])

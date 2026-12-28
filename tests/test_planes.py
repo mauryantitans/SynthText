@@ -8,7 +8,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 from ransac import fit_plane, fit_plane_ransac  # noqa: E402
-from synth_utils import DepthCamera, rot3d  # noqa: E402
+from synth_utils import DepthCamera, ensure_proj_z, rot3d  # noqa: E402
 from synthgen import get_text_placement_mask  # noqa: E402
 
 H, W = 450, 600
@@ -53,6 +53,21 @@ def test_a_square_stays_a_square_and_is_not_mirrored(normal, distance):
         assert abs(size / np.linalg.norm(down) - 1) < 0.03 and abs(right @ down) < 0.03 * size**2 and abs(size / first - 1) < 0.03
         a, b = image[1] - image[0], image[2] - image[0]
         assert a[0] * b[1] - a[1] * b[0] > 0
+
+
+def test_a_region_that_reaches_beyond_the_horizon_of_its_plane_is_left_out():
+    p, mask = plane((0, -0.94, -0.34), 5), np.zeros((H, W), bool)  # a floor whose horizon is 37 pixels below the top
+    mask[60:330, 180:470] = True
+    assert get_text_placement_mask(None, mask, p) is not None
+    mask[10:330, 180:470] = True
+    assert get_text_placement_mask(None, mask, p) is None
+
+
+@pytest.mark.parametrize("c", [0.0, 0.1, -0.1])
+def test_a_plane_seen_edge_on_is_turned_a_little(c):
+    p = np.r_[np.array([(1 - c**2) ** 0.5, 0, c]), 3.0]
+    got = ensure_proj_z(p, 0.25)
+    assert np.isclose(np.linalg.norm(got[:3]), 1) and np.isclose(abs(got[2]), 0.25)
 
 
 def test_rotation_between_any_two_directions():
