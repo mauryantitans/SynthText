@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
+from ransac import fit_plane, fit_plane_ransac  # noqa: E402
 from synth_utils import DepthCamera, rot3d  # noqa: E402
 from synthgen import get_text_placement_mask  # noqa: E402
 
@@ -60,3 +61,25 @@ def test_rotation_between_any_two_directions():
     for a, b in pairs:
         r = rot3d(a, b)
         assert np.allclose(r @ (a / np.linalg.norm(a)), b / np.linalg.norm(b)) and np.allclose(r @ r.T, np.eye(3)) and np.linalg.det(r) > 0
+
+
+def test_a_plane_is_fitted_through_points_that_lie_on_it():
+    rng = np.random.default_rng(1)
+    for _ in range(300):
+        p = plane(rng.normal(size=3), rng.uniform(2, 10))
+        at = np.linalg.svd(p[None, :3])[2][1:]  # two directions within the plane
+        points = rng.normal(size=(20, 2)) * rng.uniform(0.2, 3, 2) @ at - p[3] * p[:3] + rng.normal(size=(20, 3)) * 0.002
+        got = fit_plane(points, p[:3])
+        assert got[:3] @ p[:3] > 0.995 and np.abs(points @ got[:3] + got[3]).max() < 0.02
+
+
+def test_nearly_every_sample_of_a_flat_wall_finds_the_wall():
+    rng, share = np.random.default_rng(2), []
+    for normal in PLANES:
+        p = plane(normal, 5)
+        x = np.stack(np.meshgrid(np.arange(100, 500, 10), np.arange(100, 350, 10)), -1).reshape(-1, 2)
+        wall = meet(x, p) + rng.normal(size=(len(x), 3)) * 0.005
+        for _ in range(20):
+            found = fit_plane_ransac(wall, rng.integers(len(wall), size=(20, 1)), z_pos=p[:3], max_iter=1)
+            share.append(found is not None and found[0][:3] @ p[:3] > 0.99)
+    assert np.mean(share) > 0.95

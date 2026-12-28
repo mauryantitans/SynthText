@@ -30,8 +30,8 @@ def fit_plane(xyz: np.ndarray, z_pos: np.ndarray | None = None) -> np.ndarray:
     """
     mean = np.mean(xyz, axis=0)
     xyz_c = xyz - mean[None, :]
-    _, v = np.linalg.eig(xyz_c.T @ xyz_c)
-    abc = v[:, np.argmin(np.linalg.eigvalsh(xyz_c.T @ xyz_c))]
+    _, v = np.linalg.eigh(xyz_c.T @ xyz_c)  # in ascending order: the first direction is the one in which the points spread least
+    abc = v[:, 0]
     d = -np.dot(abc, mean)
     abcd = np.r_[abc, d] / np.linalg.norm(abc)
     if z_pos is not None and np.dot(abcd[:3], z_pos) < 0.0:
