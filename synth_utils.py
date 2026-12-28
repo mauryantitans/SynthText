@@ -115,6 +115,12 @@ def rot3d(v1: np.ndarray, v2: np.ndarray) -> np.ndarray:
     v3 = np.cross(v1, v2)
     s = np.linalg.norm(v3)
     c = float(v1 @ v2)
+    if s < 1e-12:  # already aligned, or exactly opposite: half a turn about any axis across
+        if c > 0:
+            return np.eye(3)
+        axis = np.cross(v1, np.eye(3)[np.argmin(np.abs(v1))])
+        axis /= np.linalg.norm(axis)
+        return 2 * np.outer(axis, axis) - np.eye(3)
     Vx = ssc(v3)
     return np.eye(3) + s * Vx + (1 - c) * Vx @ Vx
 
@@ -185,7 +191,8 @@ class DepthCamera:
         ij = np.atleast_2d(ij).astype("float")
         n = ij.shape[0]
         xy_ray = (ij - np.array(center)[None, :]) / DepthCamera.f
-        z = -plane[2] / (xy_ray @ plane[:2] + plane[3])
+        # The ray z * (x, y, 1) meets a*X + b*Y + c*Z + d = 0 at this depth.
+        z = -plane[3] / (xy_ray @ plane[:2] + plane[2])
         return np.c_[xy_ray, np.ones(n)] * z[:, None]
 
     @staticmethod

@@ -1,0 +1,62 @@
+"""Text must lie on its surface as if it were painted there: python -m pytest tests"""
+import sys
+from pathlib import Path
+
+import cv2
+import numpy as np
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parents[1]))
+from synth_utils import DepthCamera, rot3d  # noqa: E402
+from synthgen import get_text_placement_mask  # noqa: E402
+
+H, W = 450, 600
+PLANES = [(0, 0, -1), (0.5, 0, -0.87), (0.707, 0, -0.707), (-0.87, 0, -0.5), (0.94, 0, -0.34), (0, -0.707, -0.707), (0, -0.94, -0.34), (0.5, -0.5, -0.707), (0, 0.6, -0.8)]
+
+
+def plane(normal, distance):
+    """The plane with this normal that the middle ray of the camera meets at a distance."""
+    n = np.array(normal, float) / np.linalg.norm(normal)
+    d = -n[2] * distance
+    return np.r_[n, d] * np.sign(d)  # the camera is on the side the normal points to
+
+
+def meet(points, abcd):
+    """Where the rays through these pixels meet the plane."""
+    ray = np.c_[(points - np.array([W, H]) / 2) / DepthCamera.f, np.ones(len(points))]
+    return ray * (-abcd[3] / (ray @ abcd[:3]))[:, None]
+
+
+@pytest.mark.parametrize("distance", [2, 5, 10])
+@pytest.mark.parametrize("normal", PLANES)
+def test_pixels_are_put_onto_the_plane(normal, distance):
+    p, ij = plane(normal, distance), np.array([[300, 225], [200, 150], [400, 300], [180, 330]])
+    xyz = DepthCamera.plane2xyz((W / 2, H / 2), ij, p)
+    assert np.allclose(xyz @ p[:3] + p[3], 0) and np.allclose(xyz, meet(ij, p)) and (xyz[:, 2] > 0).all()
+
+
+@pytest.mark.parametrize("distance", [2, 5, 10])
+@pytest.mark.parametrize("normal", PLANES)
+def test_a_square_stays_a_square_and_is_not_mirrored(normal, distance):
+    p, mask = plane(normal, distance), np.zeros((H, W), bool)
+    mask[120:330, 180:470] = True
+    free, _, back = get_text_placement_mask(None, mask, p, pad=2)
+    middle = np.array(free.shape[::-1]) / 2
+    for x, y in ((0, 0), (0.3, 0), (-0.3, 0), (0, 0.3), (0, -0.3)):  # as large and as square at every place
+        q = middle + np.array([x, y]) * free.shape[::-1]
+        image = cv2.perspectiveTransform(np.array([[q, q + [9, 0], q + [0, 9]]], np.float64), back)[0]
+        on = meet(image, p)
+        right, down = on[1] - on[0], on[2] - on[0]
+        size = np.linalg.norm(right)
+        first = size if (x, y) == (0, 0) else first
+        assert abs(size / np.linalg.norm(down) - 1) < 0.03 and abs(right @ down) < 0.03 * size**2 and abs(size / first - 1) < 0.03
+        a, b = image[1] - image[0], image[2] - image[0]
+        assert a[0] * b[1] - a[1] * b[0] > 0
+
+
+def test_rotation_between_any_two_directions():
+    rng = np.random.default_rng(0)
+    pairs = [*rng.normal(size=(20, 2, 3)), np.array([[0, 0, -1.0], [0, 0, -1.0]]), np.array([[0, 0, 1.0], [0, 0, -1.0]]), np.array([[1, 2, 3.0], [-1, -2, -3.0]])]
+    for a, b in pairs:
+        r = rot3d(a, b)
+        assert np.allclose(r @ (a / np.linalg.norm(a)), b / np.linalg.norm(b)) and np.allclose(r @ r.T, np.eye(3)) and np.linalg.det(r) > 0
