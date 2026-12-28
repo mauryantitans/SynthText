@@ -694,9 +694,9 @@ class FontState:
                 return 1.0
             sizes_arr = np.array([m for m, _ in valid], dtype="float64")[:, [3, 4]]
             w_arr = np.array([w for _, w in valid], dtype="float64")
-            ratios = np.abs(sizes_arr[:, 1] / np.maximum(sizes_arr[:, 0], 1e-6))
-            good = np.isfinite(ratios)
-            ratios, w_arr = ratios[good], w_arr[good]
+            high, wide = sizes_arr.T
+            good = high > 0  # "_" lies below the line: it has no height to compare its width with
+            ratios, w_arr = np.abs(wide[good] / high[good]), w_arr[good]
             if len(ratios) == 0:
                 return 1.0
             w_arr /= w_arr.sum()
