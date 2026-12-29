@@ -8,7 +8,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 from ransac import fit_plane, fit_plane_ransac  # noqa: E402
-from synth_utils import DepthCamera, ensure_proj_z, rot3d  # noqa: E402
+from synth_utils import DepthCamera, ensure_proj_z, rot3d, unrotate2d  # noqa: E402
 from synthgen import get_text_placement_mask  # noqa: E402
 
 H, W = 450, 600
@@ -76,6 +76,16 @@ def test_rotation_between_any_two_directions():
     for a, b in pairs:
         r = rot3d(a, b)
         assert np.allclose(r @ (a / np.linalg.norm(a)), b / np.linalg.norm(b)) and np.allclose(r @ r.T, np.eye(3)) and np.linalg.det(r) > 0
+
+
+@pytest.mark.parametrize("degrees", [-40, -10, 5, 30])
+def test_a_turned_rectangle_is_set_upright(degrees):
+    a = np.radians(degrees)
+    turn = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]])
+    box = np.array([[-3.0, -1], [3, -1], [3, 1], [-3, 1]])
+    back = unrotate2d((turn @ box.T).T + [7, 2])
+    assert np.isrealobj(back)  # NumPy 2.6 calls the numbers complex, and no text found a place
+    assert np.allclose(back @ turn @ box.T, box.T)
 
 
 def test_a_plane_is_fitted_through_points_that_lie_on_it():

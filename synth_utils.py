@@ -136,6 +136,7 @@ def unrotate2d(pts: np.ndarray) -> np.ndarray | None:
     mu = np.median(pts, axis=0)
     pts = pts - mu[None, :]
     _, R = np.linalg.eig(pts.T @ pts)
+    R = R.real  # newer versions of NumPy call them complex, though those of a symmetric matrix are real
     R = R / np.linalg.norm(R, axis=0)[None, :]
 
     # Align R with the x-y axes.
